@@ -44,6 +44,7 @@ CREATE TABLE IF NOT EXISTS accounts (
   status TEXT NOT NULL DEFAULT 'active', -- active | disabled
   password_hash TEXT NOT NULL, -- pbkdf2-sha256$<iterations>$<salt>$<hash>
   must_change INTEGER NOT NULL DEFAULT 1, -- 1 after create or reset: they pick their own at sign-in
+  temp_expires INTEGER, -- when the temporary password stops working (72 h); 0 once it was used to sign in
   created_at INTEGER NOT NULL,
   created_by TEXT NOT NULL DEFAULT '',
   last_sign_in INTEGER,

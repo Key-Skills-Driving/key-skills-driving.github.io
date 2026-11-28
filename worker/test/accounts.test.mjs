@@ -75,7 +75,7 @@ async function firstSignIn(username, temp, password, pin, extra = {}) {
   return { auth, first: r };
 }
 
-const ownerPhone = device();
+let ownerPhone = device(); // whichever phone wins the claim race below
 const eliPhone = device();
 const patOld = device(); // Pat's old-style phone, approved late in the run
 let eliTemp;
@@ -85,9 +85,13 @@ let earlie;
 let sam;
 let samId;
 
-test('old-style phones still work: claim admin, join, approve', async () => {
-  const claimed = await api('/admin/claim', { body: { name: 'Earlie' }, auth: ownerPhone });
-  assert.equal(claimed.owner, true);
+test('old-style phones still work: claim admin (one winner when two race), join, approve', async () => {
+  const rival = device();
+  const [a, b] = await Promise.all([ownerPhone, rival].map((auth) => api('/admin/claim', { body: { name: 'Earlie' }, auth })));
+  assert.deepEqual([a.http, b.http].sort(), [200, 403], 'exactly one claim wins');
+  if (b.http === 200) ownerPhone = rival;
+  assert.equal((a.http === 200 ? a : b).owner, true);
+  assert.equal((await api('/admin/claim', { body: { name: 'Late' }, auth: device() })).http, 403);
   const join = await api('/join', { body: { name: 'Eli' }, auth: eliPhone });
   assert.equal(join.status, 'pending');
   const phones = await api('/admin/phones', { auth: ownerPhone });
@@ -160,6 +164,33 @@ test("Eli signs in on his approved phone: it's linked and must pick a password, 
   assert.equal(pinned.admin, true);
   assert.equal(pinned.owner, false);
   assert.equal((await api('/test-routes', { auth: eli })).http, 200);
+});
+
+test('a temporary password works for one sign-in, within 72 hours', async () => {
+  const t = await api('/admin/accounts/create', { body: { name: 'Tess', username: 'tess' }, auth: ownerPhone });
+  const first = await api('/auth/sign-in', { body: { username: 'tess', password: t.created.password } });
+  assert.equal(first.http, 200, first.error);
+  const again = await api('/auth/sign-in', { body: { username: 'tess', password: t.created.password } });
+  assert.equal(again.http, 403);
+  assert.equal(again.code, 'temp-expired');
+  assert.match(again.error, /ask your admin for a new one/i);
+  assert.equal((await api('/auth/password', { body: { password: 'blue gate by the canal' }, auth: session(first.session) })).needs, 'pin-set', 'the first sign-in still finishes');
+
+  const u = await api('/admin/accounts/create', { body: { name: 'Uma', username: 'uma' }, auth: ownerPhone });
+  const late = await api('/auth/sign-in', { body: { username: 'uma', password: u.created.password }, at: clock + 73 * HOUR });
+  assert.equal(late.code, 'temp-expired', 'after 72 hours');
+  // A reset hands out a fresh one, good for another 72 hours.
+  const r = await api('/admin/accounts/reset', { body: { id: u.created.id }, auth: ownerPhone, at: clock + 73 * HOUR });
+  const ok = await api('/auth/sign-in', { body: { username: 'uma', password: r.created.password }, at: clock + 74 * HOUR });
+  assert.equal(ok.http, 200, ok.error);
+});
+
+test('guesses sent side by side are all counted: at most 5 get checked', async () => {
+  const ip = '198.51.100.7';
+  const replies = await Promise.all(Array.from({ length: 10 }, () => api('/auth/sign-in', { body: { username: 'tess', password: 'a wrong guess here' }, ip, at: clock + MIN })));
+  const wrong = replies.filter((r) => r.code === 'wrong').length;
+  assert.ok(wrong <= 5, `${wrong} wrong-password answers; the rest should be locked`);
+  assert.equal((await api('/auth/sign-in', { body: { username: 'tess', password: 'blue gate by the canal' }, ip, at: clock + MIN })).code, 'locked');
 });
 
 test("Earlie signs in on the master admin's phone and stays master admin", async () => {
@@ -431,6 +462,23 @@ test('role carry-over: only a real sign-in on the phone gives its role, once, an
   assert.equal(list.accounts.find((a) => a.username === 'kit').roleFrom, '');
 });
 
+test("only the master admin makes admins or touches an admin's phone; moved phones stay moved", async () => {
+  const desk = device();
+  await api('/join', { body: { name: 'Desk 2' }, auth: desk });
+  const id = (await api('/admin/phones', { auth: earlie })).phones.find((p) => p.name === 'Desk 2').id;
+  assert.equal((await api('/admin/approve', { body: { id }, auth: eli })).http, 200, 'any admin approves a plain phone');
+  assert.equal((await api('/admin/role', { body: { id, admin: true }, auth: eli })).http, 403, 'an admin cannot make admins');
+  assert.equal((await api('/admin/role', { body: { id, admin: true }, auth: earlie })).http, 200);
+  assert.equal((await api('/admin/role', { body: { id, admin: false }, auth: eli })).http, 403);
+  assert.equal((await api('/admin/remove', { body: { id }, auth: eli })).http, 403, "an admin cannot remove an admin's phone");
+  assert.equal((await api('/admin/approve', { body: { id }, auth: eli })).http, 403);
+  const moved = (await api('/admin/phones', { auth: earlie })).phones.find((p) => p.status === 'moved');
+  const again = await api('/admin/approve', { body: { id: moved.id }, auth: earlie });
+  assert.equal(again.http, 409, 'a moved phone is never approved again');
+  assert.equal((await api('/admin/phones', { auth: earlie })).phones.find((p) => p.id === moved.id).status, 'moved');
+  assert.equal((await api('/admin/remove', { body: { id }, auth: earlie })).http, 200, 'the master admin can');
+});
+
 test('pings: an account turns them on per phone; admins can send a test ping', async () => {
   const none = await api('/admin/accounts/ping', { body: { id: samId }, auth: eli });
   assert.equal(none.http, 409);
@@ -456,6 +504,15 @@ test('only the master admin passes the role on, with the confirm flag', async ()
   const back = await api('/admin/accounts/transfer', { body: { id: earlieId, confirm: true }, auth: eli });
   assert.equal(back.accounts.find((a) => a.id === earlieId).role, 'owner');
   assert.equal(back.accounts.find((a) => a.id === eliId).role, 'admin');
+});
+
+test('wrong PINs sent side by side still end the session at 5', async () => {
+  const ip = '198.51.100.8';
+  const v = await api('/admin/accounts/create', { body: { name: 'Vic', username: 'vic' }, auth: earlie });
+  const { auth } = await firstSignIn('vic', v.created.password, 'red van on baseline road', '640213', { ip });
+  const replies = await Promise.all(Array.from({ length: 8 }, () => api('/auth/pin', { body: { pin: '000001' }, auth, ip })));
+  assert.ok(replies.filter((r) => r.code === 'wrong').length <= 4, replies.map((r) => r.code).join(','));
+  assert.equal((await api('/me', { auth })).code, 'signed-out');
 });
 
 test('20 wrong tries in an hour from one connection blocks it from signing in', async () => {

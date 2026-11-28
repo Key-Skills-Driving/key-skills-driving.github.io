@@ -14,6 +14,7 @@ export const DAY = 24 * HOUR;
 export const SESSION_IDLE = 30 * DAY;
 export const SESSION_MAX = 90 * DAY;
 export const PIN_AFTER = 12 * HOUR;
+export const TEMP_LIFE = 72 * HOUR; // a temporary password works for one sign-in within this long
 // The most PBKDF2 iterations Cloudflare Workers' WebCrypto allows.
 const ITERATIONS = 100000;
 const LOCK_TRIES = 5; // wrong tries for one username ...
@@ -106,30 +107,50 @@ export const actorOf = (who) => (who?.kind === 'account' ? who.account.id : `pho
 
 // ---------- login limits ----------
 
-// Refuses before any password is checked if this connection or this username is blocked.
-async function guard(env, username, ip, now) {
-  const fromIp = await env.DB.prepare('SELECT COUNT(*) AS n FROM login_attempts WHERE ip = ? AND ok = 0 AND at > ?').bind(ip, now - HOUR).first();
-  if (fromIp.n >= IP_TRIES) throw new Refusal(429, 'Too many wrong tries from this connection. Wait an hour, then try again.', 'blocked');
+const lockedMessage = (ms) => `Too many wrong tries for this username. Try again in ${minutes(ms)}, or ask your admin to reset your password.`;
+
+// Wrong tries for this username since the window opened, the last lockout ended or the last good try.
+async function failsSince(env, username, now) {
   const lock = await env.DB.prepare('SELECT until FROM lockouts WHERE username = ?').bind(username).first();
-  if (lock && lock.until > now) throw new Refusal(429, `Too many wrong tries for this username. Try again in ${minutes(lock.until - now)}, or ask your admin to reset your password.`, 'locked');
+  const since = Math.max(now - LOCK_WINDOW, lock?.until || 0);
+  // "After the last good try" goes by row order, not time: a good try is marked ok only after the tries
+  // sent alongside it were written, and those must still count.
+  return (await env.DB.prepare(`SELECT COUNT(*) AS n FROM login_attempts WHERE username = ? AND ok = 0 AND at > ?
+    AND id > (SELECT COALESCE(MAX(id), 0) FROM login_attempts WHERE username = ? AND ok = 1)`).bind(username, since, username).first()).n;
 }
 
-// Writes the try down. The 5th wrong one in 15 minutes locks the username, for 15 minutes the first time
-// in a day, then 30, 60 ... up to 24 hours. Returns the lock refusal to throw, if it just locked.
-async function recordTry(env, ctx, { username, ip, ok, kind }, now) {
-  await env.DB.prepare('INSERT INTO login_attempts (username, ip, at, ok, kind) VALUES (?, ?, ?, ?, ?)').bind(username, ip, now, ok ? 1 : 0, kind).run();
-  if (ok) return null;
+// Called before any password or PIN is checked. Refuses if this connection or username is blocked, then
+// writes the try down as wrong (ok = 0) straight away, so guesses sent side by side each see the others
+// already counted; markOk turns it into a good try once the secret checks out. Returns the try's id.
+async function guard(env, ctx, username, ip, kind, now) {
   const lock = await env.DB.prepare('SELECT until FROM lockouts WHERE username = ?').bind(username).first();
-  const lastOk = await env.DB.prepare('SELECT MAX(at) AS at FROM login_attempts WHERE username = ? AND ok = 1').bind(username).first();
-  const since = Math.max(now - LOCK_WINDOW, lock?.until || 0, lastOk?.at || 0);
-  const fails = await env.DB.prepare('SELECT COUNT(*) AS n FROM login_attempts WHERE username = ? AND ok = 0 AND at > ?').bind(username, since).first();
-  if (fails.n < LOCK_TRIES) return null;
+  if (lock && lock.until > now) throw new Refusal(429, lockedMessage(lock.until - now), 'locked');
+  const row = await env.DB.prepare('INSERT INTO login_attempts (username, ip, at, ok, kind) VALUES (?, ?, ?, 0, ?) RETURNING id').bind(username, ip, now, kind).first();
+  // Both counts include this try, hence ">" where the old check (before writing) used ">=".
+  const fromIp = await env.DB.prepare('SELECT COUNT(*) AS n FROM login_attempts WHERE ip = ? AND ok = 0 AND at > ?').bind(ip, now - HOUR).first();
+  if (fromIp.n > IP_TRIES) throw new Refusal(429, 'Too many wrong tries from this connection. Wait an hour, then try again.', 'blocked');
+  // More than 5 wrong tries counted, this one included: guesses sent side by side. Lock now, unchecked.
+  if ((await failsSince(env, username, now)) > LOCK_TRIES) throw (await recordFail(env, ctx, { username, kind }, now)) || new Refusal(429, lockedMessage(LOCK_BASE), 'locked');
+  return row.id;
+}
+
+function markOk(env, tryId) {
+  return env.DB.prepare('UPDATE login_attempts SET ok = 1 WHERE id = ?').bind(tryId).run();
+}
+
+// After a wrong try (already written by guard): the 5th wrong one in 15 minutes locks the username, for
+// 15 minutes the first time in a day, then 30, 60 ... up to 24 hours. Returns the lock refusal to throw, if it just locked.
+async function recordFail(env, ctx, { username, kind }, now) {
+  if ((await failsSince(env, username, now)) < LOCK_TRIES) return null;
+  // Another try sent alongside this one already locked it: keep that lock, don't stack a longer one.
+  const current = await env.DB.prepare('SELECT until FROM lockouts WHERE username = ?').bind(username).first();
+  if (current && current.until > now) return new Refusal(429, lockedMessage(current.until - now), 'locked');
   const earlier = (await env.DB.prepare("SELECT COUNT(*) AS n FROM access_log WHERE action = 'lockout' AND target = ? AND at > ?").bind(username, now - DAY).first()).n;
   const length = Math.min(LOCK_BASE * 2 ** earlier, LOCK_MAX);
   await env.DB.prepare('INSERT INTO lockouts (username, until) VALUES (?, ?) ON CONFLICT(username) DO UPDATE SET until = excluded.until').bind(username, now + length).run();
   await log(env, now, username, 'lockout', username, `${kind}, ${minutes(length)}`);
   if (earlier + 1 === 3) ctx.waitUntil(notifyAdmins(env, { body: `${username} was locked out 3 times today. Check the Accounts list.`, url: './#/accounts', tag: 'lockout' }));
-  return new Refusal(429, `Too many wrong tries for this username. Try again in ${minutes(length)}, or ask your admin to reset your password.`, 'locked');
+  return new Refusal(429, lockedMessage(length), 'locked');
 }
 
 // ---------- sessions ----------
@@ -201,15 +222,24 @@ export async function signIn(env, ctx, request, input, phone, now) {
   if (!username || !password) throw new Refusal(400, 'Type your username and password.');
   if (username.length > 40 || password.length > 200) throw new Refusal(401, WRONG, 'wrong');
   const ip = clientIp(request);
-  await guard(env, username, ip, now);
+  const tryId = await guard(env, ctx, username, ip, 'sign-in', now);
   const acct = await env.DB.prepare('SELECT * FROM accounts WHERE username = ?').bind(username).first();
   const ok = acct ? await checkSecret(password, acct.password_hash) : (await checkSecret(password, await dummyHash()), false);
   if (!ok) {
-    const locked = await recordTry(env, ctx, { username, ip, ok: false, kind: 'sign-in' }, now);
+    const locked = await recordFail(env, ctx, { username, kind: 'sign-in' }, now);
     throw locked || new Refusal(401, WRONG, 'wrong');
   }
+  await markOk(env, tryId);
   if (acct.status !== 'active') throw new Refusal(403, 'This account is turned off. Ask your admin.', 'disabled');
-  await recordTry(env, ctx, { username, ip, ok: true, kind: 'sign-in' }, now);
+  if (acct.must_change) {
+    // A temporary password works for one sign-in, within 72 hours. Spending it is one conditional
+    // update, so two sign-ins sent at once can't both get through.
+    const spent = await env.DB.prepare('UPDATE accounts SET temp_expires = 0 WHERE id = ? AND must_change = 1 AND temp_expires > ?').bind(acct.id, now).run();
+    if (!spent.meta.changes) {
+      await log(env, now, acct.id, 'temp-refused', acct.id, acct.temp_expires ? 'expired' : 'already used');
+      throw new Refusal(403, 'That temporary password has expired or was already used. Ask your admin for a new one.', 'temp-expired');
+    }
+  }
   const sid = randomHex(16);
   const token = b64url(crypto.getRandomValues(new Uint8Array(32)));
   const label = text(typeof input.label === 'string' ? input.label.slice(0, 40) : '', 40);
@@ -276,19 +306,20 @@ export async function changePassword(env, ctx, request, who, input, now) {
   const acct = await env.DB.prepare('SELECT password_hash FROM accounts WHERE id = ?').bind(who.account.id).first();
   if (!s.must_change) {
     // Changing it later needs the current one, with the same limits as signing in.
-    const ip = clientIp(request);
-    await guard(env, who.account.username, ip, now);
+    const tryId = await guard(env, ctx, who.account.username, clientIp(request), 'password', now);
     const ok = await checkSecret(typeof input.current === 'string' ? input.current : '', acct.password_hash);
-    const locked = await recordTry(env, ctx, { username: who.account.username, ip, ok, kind: 'password' }, now);
-    if (!ok) throw locked || new Refusal(401, "That isn't your current password.", 'wrong');
+    if (!ok) throw (await recordFail(env, ctx, { username: who.account.username, kind: 'password' }, now)) || new Refusal(401, "That isn't your current password.", 'wrong');
+    await markOk(env, tryId);
   }
   const problem = passwordProblem(password, who.account.username);
   if (problem) throw new Refusal(400, problem, 'weak');
   if (s.must_change && (await checkSecret(password, acct.password_hash))) throw new Refusal(400, 'Pick a new password, not the one your admin gave you.', 'weak');
-  const steps = [env.DB.prepare('UPDATE accounts SET password_hash = ?, must_change = 0 WHERE id = ?').bind(await hashSecret(password), who.account.id)];
-  // A change you chose signs out your other phones; the first one after a reset has nothing else to sign out.
-  if (!s.must_change) steps.push(env.DB.prepare('DELETE FROM sessions WHERE account_id = ? AND id != ?').bind(who.account.id, who.id));
-  await env.DB.batch(steps);
+  // Every password change, the first one after a temporary password included, signs out the account's
+  // other phones: whoever else got in with the old (or temporary) password is out.
+  await env.DB.batch([
+    env.DB.prepare('UPDATE accounts SET password_hash = ?, must_change = 0, temp_expires = NULL WHERE id = ?').bind(await hashSecret(password), who.account.id),
+    env.DB.prepare('DELETE FROM sessions WHERE account_id = ? AND id != ?').bind(who.account.id, who.id),
+  ]);
   await log(env, now, who.account.id, 'password-change', who.account.id, s.must_change ? 'first sign-in' : '');
   return accountMe(await reload(env, who.id, now));
 }
@@ -305,24 +336,25 @@ export async function unlock(env, ctx, request, who, input, now) {
   // The phone can lock itself before the server would (it was closed 12 hours), so the PIN is checked
   // whenever one is set, not only when the server asks for it.
   if (who.needs === 'password' || who.needs === 'pin-set') return accountMe(who);
-  const ip = clientIp(request);
   const username = who.account.username;
-  await guard(env, username, ip, now);
+  const tryId = await guard(env, ctx, username, clientIp(request), 'pin', now);
   const pin = typeof input.pin === 'string' ? input.pin : '';
   const ok = /^\d{6}$/.test(pin) && (await checkSecret(pin, who.session.pin_hash));
-  const locked = await recordTry(env, ctx, { username, ip, ok, kind: 'pin' }, now);
   if (!ok) {
-    const fails = who.session.pin_fails + 1;
+    const locked = await recordFail(env, ctx, { username, kind: 'pin' }, now);
+    // Counted in the database itself, so wrong PINs sent side by side can't each see the same old count.
+    const row = await env.DB.prepare('UPDATE sessions SET pin_fails = pin_fails + 1 WHERE id = ? RETURNING pin_fails').bind(who.id).first();
+    const fails = row ? row.pin_fails : PIN_TRIES; // no row: the session already ended
     if (fails >= PIN_TRIES) {
       await env.DB.prepare('DELETE FROM sessions WHERE id = ?').bind(who.id).run();
-      await log(env, now, who.account.id, 'session-end', who.id, `wrong PIN ${PIN_TRIES} times`);
+      if (row) await log(env, now, who.account.id, 'session-end', who.id, `wrong PIN ${PIN_TRIES} times`);
       throw signedOut(`Wrong PIN ${PIN_TRIES} times, so this phone was signed out. Sign in with your password.`);
     }
-    await env.DB.prepare('UPDATE sessions SET pin_fails = ? WHERE id = ?').bind(fails, who.id).run();
     if (locked) throw locked;
     const left = PIN_TRIES - fails;
     throw new Refusal(401, `Wrong PIN. ${left} ${left === 1 ? 'try' : 'tries'} left before you need your password.`, 'wrong');
   }
+  await markOk(env, tryId);
   await env.DB.batch([
     env.DB.prepare('UPDATE sessions SET pin_fails = 0, last_used = ? WHERE id = ?').bind(now, who.id),
     env.DB.prepare('UPDATE accounts SET last_seen = ? WHERE id = ?').bind(now, who.account.id),
@@ -431,8 +463,8 @@ export async function createAccount(env, who, input, now) {
   }
   const id = randomHex(16);
   const password = tempPassword();
-  await env.DB.prepare('INSERT INTO accounts (id, username, name, role, status, password_hash, must_change, created_at, created_by) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)')
-    .bind(id, username, name, role, 'active', await hashSecret(password), now, actorOf(who)).run();
+  await env.DB.prepare('INSERT INTO accounts (id, username, name, role, status, password_hash, must_change, temp_expires, created_at, created_by) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?)')
+    .bind(id, username, name, role, 'active', await hashSecret(password), now + TEMP_LIFE, now, actorOf(who)).run();
   if (phone) {
     await env.DB.prepare('UPDATE phones SET account_id = ? WHERE id = ?').bind(id, phone.id).run();
     await log(env, now, actorOf(who), 'phone-linked', `phone:${phone.id}`, `${phone.name}, account made from the phone`);
@@ -448,7 +480,7 @@ export async function resetPassword(env, who, input, now) {
   mayManage(who, t);
   const password = tempPassword();
   await env.DB.batch([
-    env.DB.prepare('UPDATE accounts SET password_hash = ?, must_change = 1 WHERE id = ?').bind(await hashSecret(password), t.id),
+    env.DB.prepare('UPDATE accounts SET password_hash = ?, must_change = 1, temp_expires = ? WHERE id = ?').bind(await hashSecret(password), now + TEMP_LIFE, t.id),
     env.DB.prepare('DELETE FROM sessions WHERE account_id = ?').bind(t.id),
     // Clears any lockout, and the wrong tries before it.
     env.DB.prepare('INSERT INTO lockouts (username, until) VALUES (?, ?) ON CONFLICT(username) DO UPDATE SET until = excluded.until').bind(t.username, now),

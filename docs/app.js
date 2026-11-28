@@ -11,7 +11,7 @@ import {
 } from './routes.js';
 
 // Bump together with CACHE in sw.js on every release.
-const VERSION = '3.18.0';
+const VERSION = '3.19.0';
 
 const AI_APPS = {
   chatgpt: { label: 'ChatGPT', url: 'https://chatgpt.com/' },
@@ -1841,8 +1841,8 @@ function phonesBody() {
       ${p.status === 'moved' ? '' : `<div class="phone-meta">${p.last_seen ? `Last used ${esc(whenLabel(p.last_seen))}` : 'Not used yet'}</div>`}
       ${accountPart(p)}
       ${p.id === me || p.owner || p.status === 'moved' ? '' : `<div class="two">
-        <button class="btn" data-action="toggle-admin" data-id="${esc(p.id)}" data-admin="${p.admin ? '0' : '1'}">${p.admin ? 'Remove admin' : 'Make admin'}</button>
-        <button class="btn btn-danger-soft" data-action="remove-phone" data-id="${esc(p.id)}" data-name="${esc(p.name)}">Remove</button>
+        ${iAmOwner ? `<button class="btn" data-action="toggle-admin" data-id="${esc(p.id)}" data-admin="${p.admin ? '0' : '1'}">${p.admin ? 'Remove admin' : 'Make admin'}</button>` : ''}
+        ${iAmOwner || !p.admin ? `<button class="btn btn-danger-soft" data-action="remove-phone" data-id="${esc(p.id)}" data-name="${esc(p.name)}">Remove</button>` : ''}
       </div>${iAmOwner && !state.account ? `<button class="btn btn-block btn-outline" data-action="transfer-start" data-id="${esc(p.id)}" data-name="${esc(p.name)}">Make master admin</button>` : ''}`}
     </div>`;
   return `${transferCard}
@@ -1913,7 +1913,7 @@ function accountsBody() {
   const createdCard = c ? `<section class="card created-card">
       <h2 class="card-title">${c.reset ? `New temporary password for ${esc(c.name)}` : `${esc(c.name)}'s account is ready`}</h2>
       ${c.phone ? `<p class="ok-line">Linked to the phone "${esc(c.phone)}". When they sign in there, it moves over to the account.</p>` : ''}
-      <p>Give them this <strong>in person or by text</strong>. It's shown only now; they choose their own when they sign in.</p>
+      <p>Give them this <strong>in person or by text</strong>. It's shown only now, works for one sign-in within 72 hours, and they choose their own when they sign in.</p>
       <p class="login-line">Username: <strong>${esc(c.username)}</strong><br>Temporary password: <strong class="mono">${esc(c.password)}</strong></p>
       <div class="two">
         <button class="btn btn-primary" data-action="copy-login">Copy</button>

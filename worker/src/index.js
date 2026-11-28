@@ -16,7 +16,12 @@ import { Refusal, text, sha256 } from './util.js';
 import { notifyAdmins } from './push.js';
 import * as acc from './accounts.js';
 
-const APP_ORIGINS = new Set(['https://key-skills-driving.github.io', 'http://localhost:5173']);
+const APP_ORIGIN = 'https://key-skills-driving.github.io';
+const DEV_ORIGIN = 'http://localhost:5173';
+// The local test page is let in only when this server itself runs locally (wrangler dev on localhost /
+// 127.0.0.1), never on the live worker.
+const isLocal = (request) => ['localhost', '127.0.0.1'].includes(new URL(request.url).hostname);
+const allowedOrigin = (origin, request) => origin === APP_ORIGIN || (origin === DEV_ORIGIN && isLocal(request));
 const MAX = { name: 40, raw: 8000, current: 8000, change: 2000, extra: 800, key: 200 };
 const DAILY_LIMIT = 200; // breakdowns per phone (or account) per day, so one lost phone can't use up the school's free allowance
 const MAX_WAITING = 50;
@@ -31,7 +36,7 @@ export default {
 
   async fetch(request, env, ctx) {
     const origin = request.headers.get('Origin') || '';
-    const cors = APP_ORIGINS.has(origin) ? { 'Access-Control-Allow-Origin': origin, Vary: 'Origin' } : {};
+    const cors = allowedOrigin(origin, request) ? { 'Access-Control-Allow-Origin': origin, Vary: 'Origin' } : {};
     if (request.method === 'OPTIONS') {
       return new Response(null, {
         status: 204,
@@ -39,7 +44,7 @@ export default {
       });
     }
     try {
-      if (!APP_ORIGINS.has(origin)) throw new Refusal(403, 'This server only works from the KS Glovebox app.');
+      if (!allowedOrigin(origin, request)) throw new Refusal(403, 'This server only works from the KS Glovebox app.');
       // Tests move the clock forward (lockouts, the 12-hour PIN, 30-day sessions); only `wrangler dev
       // --var TEST_CLOCK:1` turns that on, never the live server.
       const testNow = env.TEST_CLOCK === '1' ? Number(request.headers.get('X-Test-Now')) : 0;
@@ -123,10 +128,10 @@ async function handle(request, env, ctx, now) {
     case 'POST /test-routes/delete': await requireAdmin(phone); return deleteTestRoute(env, input.id);
     case 'POST /admin/claim': return claimAdmin(phone, input, env);
     case 'GET /admin/phones': await requireAdmin(phone); return listPhones(env);
-    case 'POST /admin/approve': await requireAdmin(phone); return setStatus(env, input.id, 'approved');
+    case 'POST /admin/approve': await requireAdmin(phone); return setStatus(env, phone, input.id, 'approved');
     case 'POST /admin/remove': await requireAdmin(phone); return removePhone(env, phone, input.id);
     case 'POST /admin/phones/unlink': await requireAdmin(phone); await acc.unlinkPhone(env, who, input, now); return listPhones(env);
-    case 'POST /admin/role': await requireAdmin(phone); return setAdmin(env, phone, input.id, !!input.admin);
+    case 'POST /admin/role': await requireAdmin(phone); requireOwner(phone, 'Only the master admin can make or remove admins.'); return setAdmin(env, phone, input.id, !!input.admin);
     case 'POST /admin/transfer': await requireAdmin(phone); return transferOwner(env, phone, input.id, input.confirm);
     case 'POST /admin/key': await requireAdmin(phone); return saveKey(env, input.key);
     default:
@@ -384,10 +389,30 @@ async function claimAdmin(phone, input, env) {
   if (phone.kind !== 'phone' || await adminExists(env)) throw new Refusal(403, 'This school already has an admin.');
   const name = text(input.name, MAX.name) || 'Admin';
   const now = Date.now();
-  // The first admin is also the master admin.
-  await env.DB.prepare(`INSERT INTO phones (id, token_hash, name, status, admin, owner, created_at, approved_at) VALUES (?, ?, ?, 'approved', 1, 1, ?, ?)
-    ON CONFLICT(id) DO UPDATE SET status = 'approved', admin = 1, owner = 1, name = excluded.name, approved_at = excluded.approved_at`)
-    .bind(phone.id, phone.hash, name, now, now).run();
+  const nonce = `${phone.id}:${now}:${crypto.randomUUID()}`;
+  // The first admin is also the master admin, and that can happen once per database, ever. The check and
+  // the claim are one batch (one transaction): the 'owner_claimed' setting is written only while no admin
+  // or master admin exists or ever existed, and its primary key makes a second claim fail outright, so
+  // two claims at once can't both win. The phone row is written only if this claim's nonce is the one stored.
+  let res;
+  try {
+    res = await env.DB.batch([
+      env.DB.prepare(`INSERT INTO settings (name, value) SELECT 'owner_claimed', ?
+        WHERE NOT EXISTS (SELECT 1 FROM phones WHERE (admin = 1 AND status = 'approved') OR owner = 1)
+          AND NOT EXISTS (SELECT 1 FROM accounts WHERE role IN ('admin', 'owner') AND status = 'active')
+          AND NOT EXISTS (SELECT 1 FROM accounts WHERE role = 'owner')
+          AND NOT EXISTS (SELECT 1 FROM role_grants WHERE role = 'owner')`).bind(nonce),
+      env.DB.prepare(`INSERT INTO phones (id, token_hash, name, status, admin, owner, created_at, approved_at)
+        SELECT ?, ?, ?, 'approved', 1, 1, ?, ? WHERE EXISTS (SELECT 1 FROM settings WHERE name = 'owner_claimed' AND value = ?)
+        ON CONFLICT(id) DO UPDATE SET status = 'approved', admin = 1, owner = 1, name = excluded.name, approved_at = excluded.approved_at`)
+        .bind(phone.id, phone.hash, name, now, now, nonce),
+    ]);
+  } catch (err) {
+    if (/UNIQUE|constraint/i.test(String(err?.message))) throw new Refusal(403, 'This school already has an admin.');
+    throw err;
+  }
+  if (!res[1].meta.changes) throw new Refusal(403, 'This school already has an admin.');
+  await acc.log(env, now, `phone:${phone.id}`, 'admin-claim', `phone:${phone.id}`, name);
   return { status: 'approved', name, admin: true, owner: true, adminExists: true };
 }
 
@@ -411,6 +436,11 @@ async function requireAdmin(phone) {
   if (!phone.row?.admin || phone.row.status !== 'approved') throw new Refusal(403, 'Only an admin can do that.');
 }
 
+// The master admin: an old-style phone with owner = 1, or the owner account (accounts.whoFrom sets row.owner).
+function requireOwner(phone, message = 'Only the master admin can do that.') {
+  if (!phone.row?.owner || phone.row.status !== 'approved') throw new Refusal(403, message);
+}
+
 // Phones that moved to an account are listed too, with that account, so admins see whose each phone is.
 async function listPhones(env) {
   await acc.autoLinkPhones(env, Date.now());
@@ -432,8 +462,14 @@ async function isOwner(env, id) {
   return !!(await env.DB.prepare('SELECT 1 FROM phones WHERE id = ? AND owner = 1').bind(String(id)).first());
 }
 
-async function setStatus(env, id, status) {
-  const res = await env.DB.prepare('UPDATE phones SET status = ?, approved_at = ? WHERE id = ?').bind(status, Date.now(), String(id)).run();
+// A phone that moved to an account stays as it is: approving it again would bring its old secret back.
+// An admin phone can only be changed by the master admin.
+async function setStatus(env, phone, id, status) {
+  const target = await env.DB.prepare('SELECT status, admin FROM phones WHERE id = ?').bind(String(id)).first();
+  if (!target) throw new Refusal(404, 'That phone is no longer on the list.');
+  if (target.status === 'moved') throw new Refusal(409, 'That phone signs in with an account now. Manage it from the Accounts screen.');
+  if (target.admin) requireOwner(phone, "Only the master admin can change an admin's phone.");
+  const res = await env.DB.prepare("UPDATE phones SET status = ?, approved_at = ? WHERE id = ? AND status != 'moved'").bind(status, Date.now(), String(id)).run();
   if (!res.meta.changes) throw new Refusal(404, 'That phone is no longer on the list.');
   return listPhones(env);
 }
@@ -448,6 +484,7 @@ async function otherAdmins(env, id) {
 async function removePhone(env, phone, id) {
   if (await isOwner(env, id)) throw new Refusal(403, "The master admin can't be removed. They can pass the role on from their own phone.");
   const target = await env.DB.prepare('SELECT admin FROM phones WHERE id = ?').bind(String(id)).first();
+  if (target?.admin) requireOwner(phone, "Only the master admin can remove an admin's phone.");
   if (target?.admin && !(await otherAdmins(env, id))) throw new Refusal(409, "You can't remove the only admin. Make someone else an admin first.");
   await env.DB.prepare("UPDATE phones SET status = 'removed', admin = 0 WHERE id = ?").bind(String(id)).run();
   return listPhones(env);
