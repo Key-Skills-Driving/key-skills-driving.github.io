@@ -249,16 +249,28 @@ async function drivingRoute(env, input) {
     body: JSON.stringify(body),
   });
   if (res.ok) return new Response(res.body, { status: 200, headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' } });
+  // Read as text first so a non-JSON reply (an HTML error page, a gateway message) is still captured.
+  let raw = '';
+  try {
+    raw = await res.text();
+  } catch {
+    // body unreadable; the status still goes in the message
+  }
   let detail = '';
   try {
-    detail = (await res.json())?.error?.message || '';
+    const parsed = JSON.parse(raw);
+    const e = parsed?.error;
+    if (typeof e?.message === 'string' && e.message) detail = e.message;
+    else if (typeof e === 'string' && e) detail = e;
   } catch {
-    // not JSON; the status says enough
+    // not JSON; fall back to a snippet of the raw text below
   }
+  if (!detail) detail = raw.replace(/\s+/g, ' ').trim().slice(0, 200) || 'no reply body';
   if (res.status === 401 || res.status === 403) throw new Refusal(502, "The school's route key isn't working. Let your admin know.");
   if (res.status === 429) throw new Refusal(429, 'The free route service is busy or used up for today. Try again in a minute.');
-  // ORS names the point it couldn't reach ("coordinate 3"), which the app uses to swap that spot out.
-  throw new Refusal(422, detail || "Couldn't find a driving route through those spots.");
+  // ORS names the point it couldn't reach ("coordinate 3"), which the app uses to swap that spot out;
+  // the app searches the whole message, so wrapping it here keeps that working.
+  throw new Refusal(422, `Couldn't find a driving route through those spots (ORS ${res.status}: ${detail})`);
 }
 
 // ---------- addresses ----------
