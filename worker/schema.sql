@@ -1,3 +1,6 @@
+-- The whole database as it stands, for reading. Changes go in migrations/ (applied with
+-- `npx wrangler d1 migrations apply ksds-lessons --local` or `--remote`); keep this file in step.
+
 -- Phones that have asked to use the school's AI. token_hash is a SHA-256 of a secret only the phone has.
 CREATE TABLE IF NOT EXISTS phones (
   id TEXT PRIMARY KEY,
@@ -11,7 +14,8 @@ CREATE TABLE IF NOT EXISTS phones (
   last_seen INTEGER,
   day TEXT,
   day_count INTEGER NOT NULL DEFAULT 0,
-  push TEXT -- an admin's notification subscription (JSON), if they turned notifications on
+  push TEXT, -- an admin's notification subscription (JSON), if they turned notifications on
+  account_id TEXT -- set when the phone signed in to an account (status becomes 'moved')
 );
 
 -- The school's Gemini key, set by an admin from the app. Never sent back out.
@@ -29,3 +33,63 @@ CREATE TABLE IF NOT EXISTS test_routes (
   created_by TEXT NOT NULL DEFAULT '',
   created_at INTEGER NOT NULL
 );
+
+-- One row per person. role: instructor | admin | owner (the one master admin).
+CREATE TABLE IF NOT EXISTS accounts (
+  id TEXT PRIMARY KEY,
+  username TEXT NOT NULL UNIQUE, -- lower case
+  name TEXT NOT NULL,
+  role TEXT NOT NULL DEFAULT 'instructor',
+  status TEXT NOT NULL DEFAULT 'active', -- active | disabled
+  password_hash TEXT NOT NULL, -- pbkdf2-sha256$<iterations>$<salt>$<hash>
+  must_change INTEGER NOT NULL DEFAULT 1, -- 1 after create or reset: they pick their own at sign-in
+  created_at INTEGER NOT NULL,
+  created_by TEXT NOT NULL DEFAULT '',
+  last_sign_in INTEGER,
+  last_seen INTEGER,
+  day TEXT,
+  day_count INTEGER NOT NULL DEFAULT 0
+);
+
+-- One row per signed-in phone. Only a hash of the token is kept; the phone has the token.
+CREATE TABLE IF NOT EXISTS sessions (
+  id TEXT PRIMARY KEY,
+  account_id TEXT NOT NULL,
+  token_hash TEXT NOT NULL,
+  pin_hash TEXT, -- NULL until the phone sets its PIN
+  pin_fails INTEGER NOT NULL DEFAULT 0,
+  label TEXT NOT NULL DEFAULT '', -- "iPhone, Safari"
+  created_at INTEGER NOT NULL, -- the 90-day limit counts from here
+  last_used INTEGER NOT NULL, -- 30 days unused ends it; 12 hours unused asks for the PIN
+  push TEXT
+);
+CREATE INDEX IF NOT EXISTS sessions_account ON sessions (account_id);
+
+-- Every sign-in, PIN and password try, for the limits. Trimmed after 2 days by the daily cron.
+CREATE TABLE IF NOT EXISTS login_attempts (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  username TEXT NOT NULL,
+  ip TEXT NOT NULL,
+  at INTEGER NOT NULL,
+  ok INTEGER NOT NULL,
+  kind TEXT NOT NULL -- sign-in | pin | password
+);
+CREATE INDEX IF NOT EXISTS login_attempts_user ON login_attempts (username, at);
+CREATE INDEX IF NOT EXISTS login_attempts_ip ON login_attempts (ip, at);
+
+-- A username that's locked until a time. A password reset sets until = now, which also clears the count.
+CREATE TABLE IF NOT EXISTS lockouts (
+  username TEXT PRIMARY KEY,
+  until INTEGER NOT NULL
+);
+
+-- Who did what. Append-only: no route edits or deletes rows.
+CREATE TABLE IF NOT EXISTS access_log (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  at INTEGER NOT NULL,
+  actor TEXT NOT NULL, -- account id, "phone:<id>", or the username tried
+  action TEXT NOT NULL,
+  target TEXT NOT NULL DEFAULT '',
+  details TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS access_log_at ON access_log (at);

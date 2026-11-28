@@ -5,26 +5,30 @@
 // here, not sent by the phone) and fetches practice routes, only answers the app's own web address,
 // and stores no lesson text.
 //
-// Each phone makes up an id and a secret token the first time it asks to join; this server keeps
-// only a hash of the token. The first phone to claim admin becomes the admin, and after that only
-// admins can approve, remove or promote phones.
-import { buildPushPayload } from '@block65/webcrypto-web-push';
+// Two ways in, side by side until everyone has moved over (Release A of plans/permit-photos.md):
+// - Instructor accounts (accounts.js): "Authorization: Session <id>:<token>", made by an admin.
+// - Old-style phones: each phone makes up an id and a secret token the first time it asks to join; this
+//   server keeps only a hash of the token. The first phone to claim admin becomes the admin, and after
+//   that only admins can approve, remove or promote phones.
 import { systemPrompt, userMessage, modifyMessage, normalizeStyle, writeWithGemini, checkGeminiKey } from '../../docs/ai.js';
 import { cleanGuide } from '../../docs/drive.js';
+import { Refusal, text, sha256 } from './util.js';
+import { notifyAdmins } from './push.js';
+import * as acc from './accounts.js';
 
 const APP_ORIGINS = new Set(['https://key-skills-driving.github.io', 'http://localhost:5173']);
 const MAX = { name: 40, raw: 8000, current: 8000, change: 2000, extra: 800, key: 200 };
-const DAILY_LIMIT = 200; // breakdowns per phone per day, so one lost phone can't use up the school's free allowance
+const DAILY_LIMIT = 200; // breakdowns per phone (or account) per day, so one lost phone can't use up the school's free allowance
 const MAX_WAITING = 50;
-
-class Refusal extends Error {
-  constructor(status, message) {
-    super(message);
-    this.status = status;
-  }
-}
+// What a signed-in phone may still ask while it owes a new password, a new PIN or the PIN.
+const WHILE_LOCKED = new Set(['GET /me', 'POST /auth/password', 'POST /auth/pin-set', 'POST /auth/pin', 'POST /auth/sign-out']);
 
 export default {
+  // Daily: old sign-in tries and ended sessions go.
+  async scheduled(event, env) {
+    await acc.cleanUp(env, Date.now());
+  },
+
   async fetch(request, env, ctx) {
     const origin = request.headers.get('Origin') || '';
     const cors = APP_ORIGINS.has(origin) ? { 'Access-Control-Allow-Origin': origin, Vary: 'Origin' } : {};
@@ -36,14 +40,17 @@ export default {
     }
     try {
       if (!APP_ORIGINS.has(origin)) throw new Refusal(403, 'This server only works from the KS Glovebox app.');
-      const body = await handle(request, env, ctx);
+      // Tests move the clock forward (lockouts, the 12-hour PIN, 30-day sessions); only `wrangler dev
+      // --var TEST_CLOCK:1` turns that on, never the live server.
+      const testNow = env.TEST_CLOCK === '1' ? Number(request.headers.get('X-Test-Now')) : 0;
+      const body = await handle(request, env, ctx, testNow || Date.now());
       if (body instanceof Response) { // a route, passed straight through so the server never has to parse it
         Object.entries(cors).forEach(([k, v]) => body.headers.set(k, v));
         return body;
       }
       return reply(body, 200, cors);
     } catch (err) {
-      if (err instanceof Refusal) return reply({ error: err.message }, err.status, cors);
+      if (err instanceof Refusal) return reply(err.code ? { error: err.message, code: err.code } : { error: err.message }, err.status, cors);
       console.error('school server error:', err?.message || err); // the message only, never the request
       return reply({ error: 'Something went wrong on the school server. Try again.' }, 500, cors);
     }
@@ -54,16 +61,50 @@ function reply(body, status, headers) {
   return new Response(JSON.stringify(body), { status, headers: { ...headers, 'Content-Type': 'application/json', 'Cache-Control': 'no-store' } });
 }
 
-async function handle(request, env, ctx) {
+async function handle(request, env, ctx, now) {
   const { pathname } = new URL(request.url);
   const route = `${request.method} ${pathname}`;
-  const phone = await identify(request, env);
   const input = request.method === 'POST' ? await readJson(request) : {};
 
+  // Public: a student's link to one test route (the random id is the key), and signing in.
+  if (request.method === 'GET' && pathname.startsWith('/shared/')) return sharedRoute(env, pathname.slice('/shared/'.length));
+  if (route === 'POST /auth/sign-in') {
+    // An old-style phone signing in for the first time is linked to the account; a stale phone secret
+    // must never stop someone signing in, so any trouble with it is ignored here.
+    const phone = await identify(request, env, now).catch(() => null);
+    return acc.signIn(env, ctx, request, input, phone?.kind === 'phone' ? phone : null, now);
+  }
+
+  const who = await identify(request, env, now);
+  if (!who) throw new Refusal(401, 'This phone needs to sign in or ask to join first.', 'signed-out');
+  if (who.kind === 'account') {
+    if (who.needs && !WHILE_LOCKED.has(route)) {
+      const why = { password: 'Choose your own password first.', 'pin-set': 'Set a PIN for this phone first.', pin: 'Unlock with your PIN first.' }[who.needs];
+      throw new Refusal(401, why, `needs-${who.needs}`);
+    }
+    if (!who.needs) await acc.touch(env, who, now);
+  }
+  const phone = who;
+
   switch (route) {
-    case 'GET /me': return me(phone, env);
+    case 'GET /me': return who.kind === 'account' ? acc.accountMe(who) : me(phone, env);
     case 'POST /join': return join(phone, input, env, ctx);
+    case 'POST /auth/password': requireAccount(who); return acc.changePassword(env, ctx, request, who, input, now);
+    case 'POST /auth/pin-set': requireAccount(who); return acc.setPin(env, who, input, now);
+    case 'POST /auth/pin': requireAccount(who); return acc.unlock(env, ctx, request, who, input, now);
+    case 'POST /auth/sign-out': requireAccount(who); return acc.signOut(env, who, now);
+    // Pings: admins' old-style phones, and any signed-in account (for test pings now, lesson pings later).
+    case 'POST /push': requireApproved(phone); return setPush(env, phone, input.subscription);
     case 'POST /admin/push': await requireAdmin(phone); return setPush(env, phone, input.subscription);
+    case 'GET /admin/accounts': await requireAdmin(phone); return acc.listAccounts(env, now);
+    case 'POST /admin/accounts/create': await requireAdmin(phone); return acc.createAccount(env, who, input, now);
+    case 'POST /admin/accounts/reset': await requireAdmin(phone); return acc.resetPassword(env, who, input, now);
+    case 'POST /admin/accounts/disable': await requireAdmin(phone); return acc.setDisabled(env, who, input, true, now);
+    case 'POST /admin/accounts/enable': await requireAdmin(phone); return acc.setDisabled(env, who, input, false, now);
+    case 'POST /admin/accounts/role': await requireAdmin(phone); return acc.setRole(env, who, input, now);
+    case 'POST /admin/accounts/transfer': await requireAdmin(phone); return acc.transferOwnerToAccount(env, who, input, now);
+    case 'POST /admin/accounts/ping': await requireAdmin(phone); return acc.testPing(env, who, input, now);
+    case 'POST /admin/sessions/end': await requireAdmin(phone); return acc.endSession(env, who, input, now);
     case 'POST /breakdown': {
       await allowWriting(phone, env);
       const raw = text(input.raw, MAX.raw, 'notes');
@@ -88,8 +129,6 @@ async function handle(request, env, ctx) {
     case 'POST /admin/transfer': await requireAdmin(phone); return transferOwner(env, phone, input.id, input.confirm);
     case 'POST /admin/key': await requireAdmin(phone); return saveKey(env, input.key);
     default:
-      // A student's link to one test route: no approval needed, the random id is the key.
-      if (request.method === 'GET' && pathname.startsWith('/shared/')) return sharedRoute(env, pathname.slice('/shared/'.length));
       throw new Refusal(404, 'Not found.');
   }
 }
@@ -103,44 +142,43 @@ async function readJson(request) {
   }
 }
 
-// `required` names the field for messages ("notes", "first name"); leave it out for optional fields.
-function text(value, max, required) {
-  const s = typeof value === 'string' ? value.trim() : '';
-  if (required && !s) throw new Refusal(400, `Nothing to go on: the ${required} came through empty.`);
-  if (s.length > max) throw new Refusal(413, `That ${required || 'text'} is too long.`);
-  return s;
-}
-
-async function sha256(value) {
-  const bytes = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(value));
-  return [...new Uint8Array(bytes)].map((b) => b.toString(16).padStart(2, '0')).join('');
-}
-
-// Every request carries the phone's id and secret token.
-async function identify(request, env) {
-  const m = (request.headers.get('Authorization') || '').match(/^Device ([a-f0-9]{32}):([A-Za-z0-9_-]{43})$/);
-  if (!m) throw new Refusal(401, 'This phone needs to ask to join first.');
+// Every request carries a signed-in session ("Session <id>:<token>") or the phone's id and secret token
+// ("Device <id>:<token>"). Returns null when there's neither.
+async function identify(request, env, now) {
+  const auth = request.headers.get('Authorization') || '';
+  const s = auth.match(/^Session ([a-f0-9]{32}):([A-Za-z0-9_-]{43})$/);
+  if (s) return acc.sessionFrom(env, s[1], s[2], now);
+  const m = auth.match(/^Device ([a-f0-9]{32}):([A-Za-z0-9_-]{43})$/);
+  if (!m) return null;
   const [, id, token] = m;
   const hash = await sha256(token);
   const row = await env.DB.prepare('SELECT * FROM phones WHERE id = ?').bind(id).first();
   if (row && row.token_hash !== hash) throw new Refusal(401, "This phone's sign-in doesn't match. Use Wipe App in Settings and ask to join again.");
-  return { id, hash, row };
+  return { kind: 'phone', id, hash, row };
 }
 
+function requireAccount(who) {
+  if (who.kind !== 'account') throw new Refusal(401, 'Sign in with your account first.', 'signed-out');
+}
+
+// Counts both old-style admin phones and admin accounts.
 async function adminExists(env) {
-  return !!(await env.DB.prepare("SELECT 1 FROM phones WHERE admin = 1 AND status = 'approved' LIMIT 1").first());
+  if (await env.DB.prepare("SELECT 1 FROM phones WHERE admin = 1 AND status = 'approved' LIMIT 1").first()) return true;
+  return !!(await env.DB.prepare("SELECT 1 FROM accounts WHERE role IN ('admin', 'owner') AND status = 'active' LIMIT 1").first());
 }
 
 async function me(phone, env) {
   const r = phone.row;
+  // 'moved' = this phone signed in to an account; the app forgets its old secret when it sees that.
   return { status: r?.status || 'none', name: r?.name || '', admin: !!(r?.admin && r.status === 'approved'), owner: !!(r?.owner && r.status === 'approved'), adminExists: await adminExists(env), push: !!r?.push };
 }
 
 async function join(phone, input, env, ctx) {
+  if (phone.kind === 'account') return acc.accountMe(phone);
   const name = text(input.name, MAX.name, 'first name');
   const now = Date.now();
   const r = phone.row;
-  if (r?.status === 'approved') return me(phone, env);
+  if (r?.status === 'approved' || r?.status === 'moved') return me(phone, env);
   if (!r) {
     const waiting = await env.DB.prepare("SELECT COUNT(*) AS n FROM phones WHERE status = 'pending'").first();
     if (waiting.n >= MAX_WAITING) throw new Refusal(429, 'Too many phones are waiting for approval. Ask your admin to clear the list.');
@@ -148,7 +186,8 @@ async function join(phone, input, env, ctx) {
   } else {
     await env.DB.prepare("UPDATE phones SET name = ?, status = 'pending', created_at = ? WHERE id = ?").bind(name, now, phone.id).run();
   }
-  ctx.waitUntil(notifyAdmins(env, name)); // after the reply goes out, so a slow push never delays the join
+  // After the reply goes out, so a slow push never delays the join.
+  ctx.waitUntil(notifyAdmins(env, { body: `${name} asked to join. Tap to approve.`, url: './#/phones', tag: 'join-request' }));
   return { status: 'pending', name, admin: false, adminExists: await adminExists(env) };
 }
 
@@ -163,37 +202,25 @@ async function setPush(env, phone, subscription) {
     value = JSON.stringify({ endpoint: s.endpoint, expirationTime: null, keys: { p256dh: s.keys.p256dh, auth: s.keys.auth } });
     if (value.length > 2000) throw new Refusal(413, 'That notification setup is too long.');
   }
-  await env.DB.prepare('UPDATE phones SET push = ? WHERE id = ?').bind(value, phone.id).run();
+  // A signed-in phone keeps its subscription on its session, so pings follow the account.
+  await env.DB.prepare(`UPDATE ${phone.kind === 'account' ? 'sessions' : 'phones'} SET push = ? WHERE id = ?`).bind(value, phone.id).run();
   return { push: !!value };
 }
 
-// Tells every admin who turned notifications on. A failure here must never break the join.
-async function notifyAdmins(env, name) {
-  if (!env.VAPID_PRIVATE_KEY || !env.VAPID_PUBLIC_KEY) return;
-  const { results } = await env.DB.prepare("SELECT id, push FROM phones WHERE admin = 1 AND status = 'approved' AND push IS NOT NULL").all();
-  const vapid = { subject: env.VAPID_SUBJECT || 'https://key-skills-driving.github.io/', publicKey: env.VAPID_PUBLIC_KEY, privateKey: env.VAPID_PRIVATE_KEY };
-  const message = {
-    data: JSON.stringify({ title: 'KS Glovebox', body: `${name} asked to join. Tap to approve.`, url: './#/phones', tag: 'join-request' }),
-    options: { ttl: 86400 },
-  };
-  await Promise.all(results.map(async (row) => {
-    try {
-      const sub = JSON.parse(row.push);
-      const res = await fetch(sub.endpoint, await buildPushPayload(message, sub, vapid));
-      // 404 or 410 means the phone let the subscription go; forget it rather than keep trying.
-      if (res.status === 404 || res.status === 410) await env.DB.prepare('UPDATE phones SET push = NULL WHERE id = ?').bind(row.id).run();
-    } catch (err) {
-      console.error('push failed:', err?.message || err);
-    }
-  }));
-}
-
 async function allowWriting(phone, env) {
+  const today = new Date().toISOString().slice(0, 10);
+  if (phone.kind === 'account') {
+    const a = await env.DB.prepare('SELECT day, day_count FROM accounts WHERE id = ?').bind(phone.account.id).first();
+    const used = a?.day === today ? a.day_count : 0;
+    if (used >= DAILY_LIMIT) throw new Refusal(429, "Your account has hit today's limit. Try again tomorrow.");
+    await env.DB.prepare('UPDATE accounts SET day = ?, day_count = ? WHERE id = ?').bind(today, used + 1, phone.account.id).run();
+    return;
+  }
   const r = phone.row;
+  if (r?.status === 'moved') throw new Refusal(401, 'This phone now signs in with an account.', 'signed-out');
   if (!r) throw new Refusal(403, "This phone hasn't joined yet. Ask to join first.");
   if (r.status === 'removed') throw new Refusal(403, 'This phone was removed. Ask to join again.');
   if (r.status !== 'approved') throw new Refusal(403, 'Still waiting for your admin to approve this phone.');
-  const today = new Date().toISOString().slice(0, 10);
   const used = r.day === today ? r.day_count : 0;
   if (used >= DAILY_LIMIT) throw new Refusal(429, "This phone has hit today's limit. Try again tomorrow.");
   await env.DB.prepare('UPDATE phones SET day = ?, day_count = ?, last_seen = ? WHERE id = ?').bind(today, used + 1, Date.now(), phone.id).run();
@@ -337,7 +364,7 @@ async function addTestRoute(env, phone, input) {
   if (count.n >= MAX_TEST_ROUTES) throw new Refusal(409, `There are already ${MAX_TEST_ROUTES} test routes. Delete one first.`);
   const id = shareId();
   await env.DB.prepare('INSERT INTO test_routes (id, name, data, created_by, created_at) VALUES (?, ?, ?, ?, ?)')
-    .bind(id, name, data, phone.row?.name || '', Date.now()).run();
+    .bind(id, name, data, phone.kind === 'account' ? phone.account.id : phone.row?.name || '', Date.now()).run();
   return { id, ...(await listTestRoutes(env)) };
 }
 
@@ -353,7 +380,7 @@ async function sharedRoute(env, id) {
 }
 
 async function claimAdmin(phone, input, env) {
-  if (await adminExists(env)) throw new Refusal(403, 'This school already has an admin.');
+  if (phone.kind !== 'phone' || await adminExists(env)) throw new Refusal(403, 'This school already has an admin.');
   const name = text(input.name, MAX.name) || 'Admin';
   const now = Date.now();
   // The first admin is also the master admin.
@@ -367,6 +394,7 @@ async function claimAdmin(phone, input, env) {
 // the confirm flag the app sets after the tick box and the confirmation. Both rows change together.
 async function transferOwner(env, phone, id, confirmed) {
   if (!phone.row?.owner) throw new Refusal(403, 'Only the master admin can pass it on.');
+  if (phone.kind === 'account') throw new Refusal(400, 'Pass master admin on to an account, from the Accounts screen.');
   if (confirmed !== true) throw new Refusal(400, 'Tick the box to confirm first.');
   if (String(id) === phone.id) throw new Refusal(400, "You're already the master admin.");
   const target = await env.DB.prepare('SELECT id, status FROM phones WHERE id = ?').bind(String(id)).first();
@@ -383,7 +411,7 @@ async function requireAdmin(phone) {
 }
 
 async function listPhones(env) {
-  const { results } = await env.DB.prepare("SELECT id, name, status, admin, owner, created_at, approved_at, last_seen FROM phones WHERE status != 'removed' ORDER BY status = 'pending' DESC, owner DESC, created_at DESC").all();
+  const { results } = await env.DB.prepare("SELECT id, name, status, admin, owner, created_at, approved_at, last_seen FROM phones WHERE status NOT IN ('removed', 'moved') ORDER BY status = 'pending' DESC, owner DESC, created_at DESC").all();
   return { phones: results.map((p) => ({ ...p, admin: !!p.admin, owner: !!p.owner })), keySet: !!(await schoolKey(env)) };
 }
 
@@ -397,8 +425,11 @@ async function setStatus(env, id, status) {
   return listPhones(env);
 }
 
+// Admin accounts count too: once admins have moved over, the last admin phone can go.
 async function otherAdmins(env, id) {
-  return (await env.DB.prepare("SELECT COUNT(*) AS n FROM phones WHERE admin = 1 AND status = 'approved' AND id != ?").bind(String(id)).first()).n;
+  const phones = (await env.DB.prepare("SELECT COUNT(*) AS n FROM phones WHERE admin = 1 AND status = 'approved' AND id != ?").bind(String(id)).first()).n;
+  const accounts = (await env.DB.prepare("SELECT COUNT(*) AS n FROM accounts WHERE role IN ('admin', 'owner') AND status = 'active'").first()).n;
+  return phones + accounts;
 }
 
 async function removePhone(env, phone, id) {

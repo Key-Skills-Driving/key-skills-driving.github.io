@@ -18,6 +18,10 @@ enabled = false
 VAPID_PUBLIC_KEY = "BGtbayMvDc_DHKp20vPVqWRE64MFyZ0uPp7NOvhMYcrA1Anga8AqZSST2tMsBWoamqHDOEuQoMWOn9MTq9DGMX0"
 VAPID_SUBJECT = "https://key-skills-driving.github.io/"
 
+# Once a day: clears old sign-in tries and ended sessions (free plan allows cron triggers).
+[triggers]
+crons = ["17 10 * * *"]
+
 [[d1_databases]]
 binding = "DB"
 database_name = "ksds-lessons"
