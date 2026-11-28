@@ -534,6 +534,19 @@ mark { padding: 0 1px; border-radius: 3px; background: var(--gold-soft); color: 
 .transfer-card p { margin: 0 0 4px; }
 .btn-danger-soft { color: var(--danger); }
 
+/* ---------- accounts: sign-in, PIN, admin list ---------- */
+
+.auth .card { margin-top: 8px; }
+.auth .card > p { margin: 0 0 12px; }
+.pin-input { font-size: 24px; letter-spacing: 0.4em; text-align: center; }
+.pill-red { background: color-mix(in srgb, var(--danger) 16%, transparent); color: var(--danger); }
+.session-line { display: flex; align-items: center; justify-content: space-between; gap: 10px; color: var(--ink-3); font-size: 14px; }
+.created-card { margin-bottom: 14px; border: 2px solid var(--gold); }
+.created-card p { margin: 0 0 10px; }
+.login-line { font-size: 17px; line-height: 1.6; }
+.mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; letter-spacing: 0.04em; }
+.settings .sub-section + .btn, .settings .ok-line + .btn { margin-top: 10px; }
+
 .label.big-label { margin-bottom: 10px; color: var(--ink); font-size: 19px; }
 .write-actions { margin-top: 18px; }
 .write-actions .two { margin-bottom: 10px; }

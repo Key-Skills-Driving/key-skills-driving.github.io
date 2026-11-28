@@ -5,12 +5,13 @@ import {
   DEFAULT_CLAUDE_MODEL, writeWithClaude, checkClaudeKey,
 } from './ai.js';
 import { qrSvg } from './review.js';
+import { visibleItems, stampItems, pinDue, deviceLabel } from './accounts.js';
 import {
   setupRoutes, parseRoutesPath, renderRoutes, renderShared, leaveRoutes, routeActions, routesInput, exportRoutes, importRoutes, forgetRoutes,
 } from './routes.js';
 
 // Bump together with CACHE in sw.js on every release.
-const VERSION = '3.15.0';
+const VERSION = '3.16.0';
 
 const AI_APPS = {
   chatgpt: { label: 'ChatGPT', url: 'https://chatgpt.com/' },
@@ -40,6 +41,10 @@ const SCHOOL_API = location.hostname === 'localhost' ? 'http://localhost:8787' :
 // status: none | pending | approved | removed. adminExists is null until the server's been asked.
 // owner = the school's one master admin: can't be removed, and only they can pass the role on.
 const defaultDevice = () => ({ id: '', token: '', status: 'none', name: '', admin: false, owner: false, adminExists: null, push: false, pushEndpoint: '' });
+// Signed in to an instructor account (the new way in; old phone approval still works alongside it).
+// session = "<id>:<token>", the only secret kept (never the password). role: instructor | admin | owner.
+// needs: '' | 'password' (pick your own) | 'pin-set' (set this phone's PIN) | 'pin' (unlock).
+// Kept in meta 'account'; meta 'lastActive' is when the app was last on screen, for the 12-hour PIN.
 // Public half of the school server's notification signing key (the private half lives on the server).
 const VAPID_PUBLIC_KEY = 'BGtbayMvDc_DHKp20vPVqWRE64MFyZ0uPp7NOvhMYcrA1Anga8AqZSST2tMsBWoamqHDOEuQoMWOn9MTq9DGMX0';
 
@@ -47,6 +52,9 @@ const state = {
   items: new Map(), // saved breakdowns: the ones you write up, plus prewritten ones
   settings: defaultSettings(),
   device: defaultDevice(),
+  account: null, // { session, id, username, name, role, needs } while signed in
+  accounts: null, // the admin's list of accounts from the school server
+  created: null, // { username, name, password, reset }: a temporary password, shown once
   phones: null, // the admin's list from the school server
   transfer: null, // { id, name }: the master admin is about to pass the role on
   openSettings: new Set(), // which Settings sections are unfolded, so a re-render doesn't fold them
@@ -223,7 +231,12 @@ async function ensureDevice() {
 // Calls the school server as this phone. Throws an Error with a message fit to show, and .status.
 // Breakdowns wait longer (90 s) than the server gives Gemini (80 s), so the server's own message arrives.
 async function school(path, body, { signal, seconds = 60 } = {}) {
-  const d = await ensureDevice();
+  // A signed-in phone uses its session; otherwise the old phone secret (made now if there's none yet).
+  let auth = state.account?.session ? `Session ${state.account.session}` : '';
+  if (!auth) {
+    const d = await ensureDevice();
+    auth = `Device ${d.id}:${d.token}`;
+  }
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), seconds * 1000);
   if (signal?.aborted) controller.abort();
@@ -232,7 +245,7 @@ async function school(path, body, { signal, seconds = 60 } = {}) {
   try {
     res = await fetch(`${SCHOOL_API}${path}`, {
       method: body ? 'POST' : 'GET',
-      headers: { Authorization: `Device ${d.id}:${d.token}`, ...(body ? { 'Content-Type': 'application/json' } : {}) },
+      headers: { Authorization: auth, ...(body ? { 'Content-Type': 'application/json' } : {}) },
       body: body ? JSON.stringify(body) : undefined,
       signal: controller.signal,
     });
@@ -246,17 +259,170 @@ async function school(path, body, { signal, seconds = 60 } = {}) {
   if (!res.ok) {
     const err = new Error(data.error || `The school server had a problem (${res.status}).`);
     err.status = res.status;
+    err.code = data.code || '';
+    // The session ended (disabled, reset, signed out from the admin area, too old): back to sign-in.
+    // It was sent with this request, so a sign-in made meanwhile isn't thrown away.
+    if (err.code === 'signed-out' && state.account && auth === `Session ${state.account.session}`) await signedOut(err.message);
+    else if (err.code.startsWith('needs-') && state.account) {
+      state.account.needs = err.code.slice('needs-'.length);
+      saveAccount();
+      render();
+    }
     throw err;
   }
   return data;
 }
 
 function applyMe(me) {
+  if (me.account && state.account) {
+    Object.assign(state.account, { ...me.account, needs: me.needs || '' });
+    saveAccount();
+  }
+  // This phone's old secret was moved to an account, but this app isn't signed in: forget the secret.
+  if (me.status === 'moved' && !state.account) {
+    state.device = { ...defaultDevice(), name: state.device.name };
+    me = { ...me, status: 'none' };
+  }
   Object.assign(state.device, {
     status: me.status || 'none', name: me.name || state.device.name, admin: !!me.admin, owner: !!me.owner, adminExists: me.adminExists ?? state.device.adminExists,
   });
   if (typeof me.push === 'boolean') state.device.push = me.push;
   saveDevice();
+}
+
+// ---------- instructor accounts ----------
+
+const saveAccount = () => db.setMeta('account', state.account ? { ...state.account } : null).catch(() => {});
+// When the app was last on screen (unlocked). Going to the background stamps it; coming back or opening
+// the app 12 hours or more later asks for the PIN. A locked app doesn't stamp, so reopening can't skip it.
+let lastActiveAt = 0;
+const markActive = () => {
+  if (state.account?.needs === 'pin') return;
+  lastActiveAt = Date.now();
+  db.setMeta('lastActive', lastActiveAt).catch(() => {});
+};
+
+// Shows the notes for whoever is signed in (see accounts.js). Nothing is deleted.
+async function loadItems() {
+  const all = await db.all('items');
+  state.items.clear();
+  visibleItems(all, state.account?.id).forEach((i) => state.items.set(i.id, i));
+}
+
+async function signIn(button) {
+  const username = ($('#si-user')?.value || '').trim();
+  const password = $('#si-pass')?.value || '';
+  if (!username || !password) {
+    toast('Type your username and password');
+    return;
+  }
+  button.disabled = true;
+  button.textContent = 'Signing in…';
+  try {
+    const res = await school('/auth/sign-in', { username, password, label: deviceLabel(navigator.userAgent, isInstalled()) });
+    state.account = { session: res.session, ...res.account, needs: res.needs || '' };
+    await saveAccount();
+    // The server moved this phone's approval to the account, so the old secret is no use now.
+    if (res.linked || state.device.id) state.device = { ...defaultDevice(), name: state.device.name };
+    applyMe(res);
+    // Every note already on this phone becomes this account's (none are moved or deleted).
+    const all = await db.all('items');
+    const stamped = stampItems(all, state.account.id);
+    if (stamped.length) await db.putMany('items', stamped);
+    await loadItems();
+    markActive();
+    state.phones = null;
+    state.accounts = null;
+    go('/', true);
+    if (!state.account.needs) toast(`Signed in as ${state.account.name}`);
+  } catch (err) {
+    toast(err.message);
+    button.disabled = false;
+    button.textContent = 'Sign in';
+  }
+}
+
+// The server ended this phone's session, or the instructor chose to sign out. Their notes stay on the
+// phone, hidden until they sign in again.
+async function signedOut(message) {
+  state.account = null;
+  await saveAccount();
+  // The old phone secret was dropped at sign-in, so this phone starts again from "not joined".
+  state.device = { ...defaultDevice(), name: state.device.name, adminExists: state.device.adminExists };
+  saveDevice();
+  state.accounts = null;
+  state.phones = null;
+  state.pendingCount = 0;
+  await loadItems().catch(() => {});
+  if (message) toast(message);
+  go('/sign-in', true);
+}
+
+async function signOutHere() {
+  if (!confirm('Sign out of this phone? Your saved breakdowns stay on it, hidden until you sign in again.')) return;
+  try {
+    await school('/auth/sign-out', {});
+  } catch { /* signed out here either way */ }
+  await signedOut('Signed out');
+}
+
+async function choosePassword(button) {
+  const current = $('#pw-current')?.value || '';
+  const password = $('#pw-new')?.value || '';
+  if (password !== ($('#pw-again')?.value || '')) {
+    toast("The two passwords don't match");
+    return;
+  }
+  button.disabled = true;
+  try {
+    applyMe(await school('/auth/password', state.account.needs === 'password' ? { password } : { current, password }));
+    toast(state.account.needs ? 'Password saved. Now set a PIN for this phone.' : 'Password changed. Your other phones were signed out.');
+    render();
+  } catch (err) {
+    toast(err.message);
+    button.disabled = false;
+  }
+}
+
+async function choosePin(button) {
+  const pin = $('#pin-new')?.value || '';
+  if (pin !== ($('#pin-again')?.value || '')) {
+    toast("The two PINs don't match");
+    return;
+  }
+  button.disabled = true;
+  try {
+    const first = state.account.needs === 'pin-set';
+    applyMe(await school('/auth/pin-set', { pin }));
+    markActive();
+    toast(first ? `You're all set, ${state.account.name}` : 'PIN changed');
+    render();
+  } catch (err) {
+    toast(err.message);
+    button.disabled = false;
+  }
+}
+
+async function unlockWithPin(button) {
+  const pin = $('#pin-enter')?.value || '';
+  if (!/^\d{6}$/.test(pin)) {
+    toast('Type your 6-number PIN');
+    return;
+  }
+  button.disabled = true;
+  try {
+    applyMe(await school('/auth/pin', { pin }));
+    markActive();
+    render();
+    syncSchool({ force: true });
+  } catch (err) {
+    toast(err.message);
+    if (state.account) {
+      button.disabled = false;
+      const input = $('#pin-enter');
+      if (input) input.value = '';
+    }
+  }
 }
 
 // Asks the school server where this phone stands (and, for admins, who's waiting). Re-renders only
@@ -265,18 +431,23 @@ let lastSync = 0;
 async function syncSchool({ force = false } = {}) {
   if (!force && Date.now() - lastSync < 20000) return;
   lastSync = Date.now();
-  const before = JSON.stringify([state.device.status, state.device.admin, state.device.adminExists, state.pendingCount]);
+  const seen = () => JSON.stringify([state.device.status, state.device.admin, state.device.adminExists, state.pendingCount, state.account?.needs, state.account?.role]);
+  const before = seen();
   try {
     applyMe(await school('/me'));
+    if (state.account?.needs) { // the server wants a password or PIN first: put that screen up
+      if (seen() !== before) render();
+      return;
+    }
     if (state.device.admin) {
       state.phones = await school('/admin/phones');
       state.pendingCount = state.phones.phones.filter((p) => p.status === 'pending').length;
-      if (state.device.push) resyncPush();
     }
+    if (state.device.push && (state.device.admin || state.account)) resyncPush();
   } catch {
     return; // offline or server down: keep what we knew
   }
-  const after = JSON.stringify([state.device.status, state.device.admin, state.device.adminExists, state.pendingCount]);
+  const after = seen();
   const typing = document.activeElement?.matches?.('input, textarea');
   if (before !== after && !typing && ['write', 'settings', 'routes'].includes(parseRoute().name)) render();
 }
@@ -290,6 +461,7 @@ function saveDraft(now = false) {
 }
 
 async function saveItem(item) {
+  if (state.account && !item.accountId) item.accountId = state.account.id; // whose note it is (accounts.js)
   await db.put('items', item);
   state.items.set(item.id, item);
   askPersist();
@@ -316,6 +488,8 @@ function parseRoute() {
     case 'settings': return { name: 'settings' };
     case 'modify': return { name: 'modify', id: null }; // the fresh breakdown on the first tab
     case 'phones': return { name: 'phones' };
+    case 'accounts': return { name: 'accounts' };
+    case 'sign-in': return { name: 'sign-in' };
     default: return { name: 'write' };
   }
 }
@@ -339,6 +513,13 @@ function render() {
   keepAwake('review', r.name === 'review');
   keepAwake('dictating', false); // re-rendering replaces the notes box, so it's no longer focused
   if (r.name !== 'routes' && r.name !== 'shared') leaveRoutes(); // frees the map; phones only allow a few at once
+  // Signed in but owing a password or PIN: nothing else shows (a student's route link has no sign-in).
+  if (state.account?.needs && r.name !== 'shared') {
+    leaveRoutes();
+    renderLock();
+    state.lastView = 'lock';
+    return;
+  }
   switch (r.name) {
     case 'saved': renderSaved(); break;
     case 'item': renderItem(r.id); break;
@@ -348,6 +529,8 @@ function render() {
     case 'shared': renderShared(r.id); break;
     case 'settings': renderSettings(); break;
     case 'phones': renderPhones(); break;
+    case 'accounts': renderAccounts(); break;
+    case 'sign-in': renderSignIn(); break;
     default: renderWrite();
   }
   if (key !== state.lastView) window.scrollTo(0, 0);
@@ -509,14 +692,16 @@ function installBanner() {
 
 // First-run help for someone new: ask the school's admin to approve this phone, once.
 function setupCard() {
-  if (aiProvider() || inSafariNotInstalled()) return '';
+  if (state.account || aiProvider() || inSafariNotInstalled()) return '';
   const d = state.device;
+  const signInLine = '<p class="hint">Got a username from your admin? <a href="#/sign-in">Sign in</a> instead.</p>';
   if (d.status === 'pending') {
     return `<section class="card setup-card">
       <h2>Waiting for approval</h2>
       <p>You asked to join as <strong>${esc(d.name)}</strong>. As soon as your admin approves this phone, <strong>Break it down</strong> writes breakdowns for you. You only do this once.</p>
       <button class="btn btn-primary btn-block" data-action="check-approval">Check again</button>
       <a class="btn btn-block" href="${esc(adminTextLink(d.name))}">Text your admin</a>
+      ${signInLine}
     </section>`;
   }
   if (state.settings.setupDismissed) return '';
@@ -525,14 +710,73 @@ function setupCard() {
     : '';
   return `<section class="card setup-card">
     <h2>Turn on free AI</h2>
-    <p>Type your first name and tap <strong>Ask to join</strong>. Your admin approves this phone once, then <strong>Break it down</strong> writes the breakdown for you. It's free.</p>
+    <p>Sign in with the account your admin gave you, and <strong>Break it down</strong> writes the breakdown for you. It's free.</p>
+    <a class="btn btn-primary btn-block" href="#/sign-in">Sign in</a>
+    <p class="hint">No account yet? Ask to join instead: type your first name, and your admin approves this phone once.</p>
     <label class="field"><span class="label">First name</span>
       <input id="join-name" value="${esc(d.name)}" maxlength="40" autocomplete="given-name" autocapitalize="words" enterkeyhint="send"></label>
-    <button class="btn btn-primary btn-block" data-action="join">Ask to join</button>
+    <button class="btn btn-block" data-action="join">Ask to join</button>
     ${firstAdmin}
     <p class="hint">Have your own Gemini key? <button class="link-inline" data-action="paste-gemini-key">Paste key</button></p>
     <button class="link-btn" data-action="dismiss-setup">Not now</button>
   </section>`;
+}
+
+// An approved phone that hasn't moved to an account yet (Release A): asked on every visit.
+function accountBanner() {
+  if (state.account || state.device.status !== 'approved') return '';
+  return `<div class="banner banner-gold"><span>Sign in with the account your admin gave you. Your saved breakdowns stay on this phone.</span><a class="btn btn-small" href="#/sign-in">Sign in</a></div>`;
+}
+
+function renderSignIn() {
+  if (state.account) return go('/', true);
+  app.innerHTML = `
+    ${header({ left: backLink('/', 'Back'), title: 'Sign in' })}
+    <main class="view auth">
+      <section class="card">
+        <h2 class="card-title">Sign in with the account your admin gave you</h2>
+        <label class="field"><span class="label">Username</span>
+          <input id="si-user" autocomplete="username" autocapitalize="off" autocorrect="off" spellcheck="false" maxlength="40" enterkeyhint="next"></label>
+        <label class="field"><span class="label">Password</span>
+          <input id="si-pass" type="password" autocomplete="current-password" maxlength="200" enterkeyhint="go"></label>
+        <button class="btn btn-primary btn-block" data-action="sign-in">Sign in</button>
+        <p class="fine">First time? Use the temporary password from your admin; you'll choose your own next, then a 6-number PIN for this phone.</p>
+        <p class="fine">Your saved breakdowns stay on this phone. Signing in in this same app keeps them.</p>
+      </section>
+      <p class="hint center">Forgot your password? Ask your admin to reset it.</p>
+    </main>`;
+}
+
+// Owing a new password, a PIN for this phone, or the PIN after 12 hours: the whole app waits behind this.
+function renderLock() {
+  const a = state.account;
+  const pinBoxes = (id, label, auto = 'off') => `<label class="field"><span class="label">${label}</span>
+    <input id="${id}" class="pin-input" type="password" inputmode="numeric" pattern="[0-9]*" maxlength="6" autocomplete="${auto}"></label>`;
+  let body = '';
+  if (a.needs === 'password') {
+    body = `<h2 class="card-title">Hi ${esc(a.name)}. Choose your own password</h2>
+      <p>At least 10 characters. A short phrase is easiest to remember, like <em>blue truck on ray road</em>.</p>
+      <label class="field"><span class="label">New password</span><input id="pw-new" type="password" autocomplete="new-password" maxlength="200"></label>
+      <label class="field"><span class="label">Same again</span><input id="pw-again" type="password" autocomplete="new-password" maxlength="200"></label>
+      <button class="btn btn-primary btn-block" data-action="choose-password">Save password</button>`;
+  } else if (a.needs === 'pin-set') {
+    body = `<h2 class="card-title">Set a PIN for this phone</h2>
+      <p>6 numbers. After the app has been closed for 12 hours, it asks for the PIN instead of your password.</p>
+      ${pinBoxes('pin-new', 'PIN')}${pinBoxes('pin-again', 'Same again')}
+      <button class="btn btn-primary btn-block" data-action="choose-pin">Set PIN</button>`;
+  } else {
+    body = `<h2 class="card-title">Welcome back, ${esc(a.name)}</h2>
+      <p>Enter this phone's PIN to open the app. It needs signal to check.</p>
+      ${pinBoxes('pin-enter', 'PIN')}
+      <button class="btn btn-primary btn-block" data-action="unlock">Unlock</button>`;
+  }
+  app.innerHTML = `
+    ${header({ title: 'KS Glovebox' })}
+    <main class="view auth">
+      <section class="card">${body}</section>
+      <p class="hint center">${a.needs === 'pin' ? 'Forgot your PIN? ' : 'Not you? '}<button class="link-inline" data-action="sign-out-lock">Sign in with a password</button></p>
+    </main>`;
+  $('input', app)?.focus();
 }
 
 function adminBanner() {
@@ -589,6 +833,7 @@ function renderWrite() {
     ${header({ title: 'Lesson Breakdown', right: settingsLink })}
     <main class="view with-tabs">
       ${installBanner()}
+      ${accountBanner()}
       ${adminBanner()}
       ${setupCard()}
       <label class="field"><span class="label big-label">What happened in the lesson?</span>
@@ -1264,7 +1509,7 @@ function renderSettings() {
   const last = st.lastBackup ? new Date(st.lastBackup).toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' }) : 'never';
   const schoolBadge = d.admin && state.pendingCount ? `${state.pendingCount} waiting` : d.status === 'pending' ? 'Waiting' : '';
 
-  const invite = `<p>Texts them the link. They ask to join from the app, and an admin approves their phone.</p>
+  const invite = `<p>Texts them the link. An admin makes them an account to sign in with (or they ask to join from the app and an admin approves their phone).</p>
         <button class="btn btn-primary btn-block" data-action="invite">${ICON.send} Invite a coworker</button>`;
 
   const gemini = `${st.geminiKey
@@ -1354,6 +1599,7 @@ function renderSettings() {
   app.innerHTML = `
     ${header({ left: backLink('/', 'Back'), title: 'Settings' })}
     <main class="view settings">
+      ${settingsSection('account', 'Account', accountSection(), state.account ? '' : d.status === 'approved' ? 'Sign in' : '')}
       ${settingsSection('invite', 'Invite a coworker', invite)}
       ${settingsSection('style', 'My style', styleSection())}
       ${settingsSection('review', 'Review card', review)}
@@ -1368,8 +1614,39 @@ function renderSettings() {
   if (state.device.adminExists === null) syncSchool({ force: true });
 }
 
+const ROLE_LABEL = { owner: 'master admin', admin: 'admin', instructor: 'instructor' };
+
+function accountSection() {
+  const a = state.account;
+  if (!a) {
+    return `<p>Sign in with the username and password your admin gave you. Your saved breakdowns stay on this phone.</p>
+      <a class="btn btn-primary btn-block" href="#/sign-in">Sign in</a>`;
+  }
+  return `<p class="ok-line">Signed in as <strong>${esc(a.name)}</strong> (${esc(a.username)}), ${esc(ROLE_LABEL[a.role] || a.role)}.</p>
+    ${a.role !== 'instructor' ? `<a class="btn btn-primary btn-block" href="#/accounts">Manage accounts</a>` : ''}
+    <details class="sub-section fold"><summary><span>Change password</span></summary><div class="section-body">
+      <label class="field"><span class="label">Current password</span><input id="pw-current" type="password" autocomplete="current-password" maxlength="200"></label>
+      <label class="field"><span class="label">New password (10 or more characters)</span><input id="pw-new" type="password" autocomplete="new-password" maxlength="200"></label>
+      <label class="field"><span class="label">Same again</span><input id="pw-again" type="password" autocomplete="new-password" maxlength="200"></label>
+      <button class="btn btn-block" data-action="choose-password">Change password</button>
+      <p class="fine">Your other phones are signed out when you change it.</p>
+    </div></details>
+    <details class="sub-section fold"><summary><span>Change this phone's PIN</span></summary><div class="section-body">
+      <label class="field"><span class="label">New PIN</span><input id="pin-new" class="pin-input" type="password" inputmode="numeric" pattern="[0-9]*" maxlength="6" autocomplete="off"></label>
+      <label class="field"><span class="label">Same again</span><input id="pin-again" class="pin-input" type="password" inputmode="numeric" pattern="[0-9]*" maxlength="6" autocomplete="off"></label>
+      <button class="btn btn-block" data-action="choose-pin">Change PIN</button>
+    </div></details>
+    ${pushControls()}
+    <button class="btn btn-block" data-action="sign-out">Sign out of this phone</button>
+    <p class="fine">Signing out keeps your saved breakdowns on this phone, hidden until you sign in again.</p>`;
+}
+
 function schoolSection() {
   const d = state.device;
+  if (state.account) {
+    return `<p>You're signed in, so <strong>Break it down</strong> uses the school's free AI.</p>
+      ${d.admin ? `<a class="btn btn-block" href="#/phones">Phones not on accounts yet${state.pendingCount ? ` (${state.pendingCount} waiting)` : ''}</a>` : ''}`;
+  }
   const as = d.name ? ` as <strong>${esc(d.name)}</strong>` : '';
   const line = {
     approved: `This phone is approved${as}${d.owner ? ' and is the <strong>master admin</strong>' : ''}. <strong>Break it down</strong> uses the school's free AI.`,
@@ -1379,7 +1656,8 @@ function schoolSection() {
   }[d.status] || '';
   let actions = '';
   if (d.admin) {
-    actions = `<a class="btn btn-primary btn-block" href="#/phones">Manage phones${state.pendingCount ? ` (${state.pendingCount} waiting)` : ''}</a>${pushControls()}`;
+    actions = `<a class="btn btn-primary btn-block" href="#/phones">Manage phones${state.pendingCount ? ` (${state.pendingCount} waiting)` : ''}</a>
+      <a class="btn btn-block" href="#/accounts">Instructor accounts</a>${pushControls()}`;
   } else if (d.adminExists === false) {
     actions = `<p class="fine">Nobody manages this school's phones yet. If that's your job, tap below on your own phone. The first phone to do it becomes the admin, and the button disappears for everyone else.</p>
       <button class="btn btn-block" data-action="claim-admin">Become the admin</button>`;
@@ -1401,10 +1679,18 @@ function pushControls() {
   if (!pushSupported()) return '<p class="fine">This phone can\'t show notifications from the app.</p>';
   if (!isInstalled()) return '<p class="fine">To get a notification when someone asks to join, use the app from your Home Screen. Notifications don\'t work in a browser tab.</p>';
   if (Notification.permission === 'denied') return '<p class="fine">Notifications are blocked for this app. Turn them on in your phone\'s Settings › Notifications › KS Glovebox (KSDS Lessons if you added it before the new name), then come back here.</p>';
+  if (state.account) {
+    return state.device.push
+      ? `<p class="ok-line">Pings are on for this phone${state.device.admin ? ' (including when someone asks to join or gets locked out)' : ''}.</p><button class="btn btn-block" data-action="push-off">Turn pings off</button>`
+      : '<button class="btn btn-block" data-action="push-on">Turn on pings for this phone</button>';
+  }
   return state.device.push
     ? '<p class="ok-line">You\'ll get a notification when someone asks to join.</p><button class="btn btn-block" data-action="push-off">Turn notifications off</button>'
     : '<button class="btn btn-block" data-action="push-on">Notify me when someone asks to join</button>';
 }
+
+// Signed-in phones keep pings on their session (any account); old-style phones only for admins.
+const pushPath = () => (state.account ? '/push' : '/admin/push');
 
 function keyBytes(base64url) {
   const padded = base64url.replace(/-/g, '+').replace(/_/g, '/').padEnd(Math.ceil(base64url.length / 4) * 4, '=');
@@ -1421,11 +1707,11 @@ async function enablePush(button) {
     }
     const reg = await navigator.serviceWorker.ready;
     const sub = (await reg.pushManager.getSubscription()) || await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: keyBytes(VAPID_PUBLIC_KEY) });
-    await school('/admin/push', { subscription: sub.toJSON() });
+    await school(pushPath(), { subscription: sub.toJSON() });
     state.device.push = true;
     state.device.pushEndpoint = sub.endpoint;
     saveDevice();
-    toast("You'll be notified when someone asks to join.");
+    toast(state.account ? 'Pings are on for this phone.' : "You'll be notified when someone asks to join.");
   } catch (err) {
     toast(err.message || "Couldn't turn notifications on.");
   } finally {
@@ -1437,7 +1723,7 @@ async function disablePush() {
   try {
     const reg = await navigator.serviceWorker.ready;
     await (await reg.pushManager.getSubscription())?.unsubscribe();
-    await school('/admin/push', { subscription: null });
+    await school(pushPath(), { subscription: null });
   } catch { /* turning off locally is what matters */ }
   state.device.push = false;
   state.device.pushEndpoint = '';
@@ -1457,7 +1743,7 @@ async function resyncPush() {
       return;
     }
     if (sub.endpoint !== state.device.pushEndpoint) {
-      await school('/admin/push', { subscription: sub.toJSON() });
+      await school(pushPath(), { subscription: sub.toJSON() });
       state.device.pushEndpoint = sub.endpoint;
       saveDevice();
     }
@@ -1544,7 +1830,7 @@ function phonesBody() {
       ${p.id === me || p.owner ? '' : `<div class="two">
         <button class="btn" data-action="toggle-admin" data-id="${esc(p.id)}" data-admin="${p.admin ? '0' : '1'}">${p.admin ? 'Remove admin' : 'Make admin'}</button>
         <button class="btn btn-danger-soft" data-action="remove-phone" data-id="${esc(p.id)}" data-name="${esc(p.name)}">Remove</button>
-      </div>${iAmOwner ? `<button class="btn btn-block btn-outline" data-action="transfer-start" data-id="${esc(p.id)}" data-name="${esc(p.name)}">Make master admin</button>` : ''}`}
+      </div>${iAmOwner && !state.account ? `<button class="btn btn-block btn-outline" data-action="transfer-start" data-id="${esc(p.id)}" data-name="${esc(p.name)}">Make master admin</button>` : ''}`}
     </div>`;
   return `${transferCard}
     <section class="card">
@@ -1558,6 +1844,139 @@ function phonesBody() {
     ${waiting.length ? `<div class="list">${waiting.map(waitingCard).join('')}</div>` : '<p class="empty-note">Nobody is waiting right now.</p>'}
     <h2 class="list-title">Approved phones</h2>
     <div class="list">${approved.map(approvedCard).join('')}</div>`;
+}
+
+// ---------- accounts: the admin area ----------
+// Admins create accounts and hand out the temporary password (shown once), reset passwords, turn
+// accounts off and on, sign out a single phone, and see last sign-in. Only the master admin makes admins
+// or passes the role on. Every action is written to the server's access log.
+
+function renderAccounts() {
+  if (!state.device.admin) return go('/settings', true);
+  app.innerHTML = `
+    ${header({ left: backLink('/settings', 'Settings'), title: 'Accounts' })}
+    <main class="view phones accounts"><div id="accounts-body">${state.accounts ? accountsBody() : '<p class="empty-note">Loading…</p>'}</div></main>`;
+  loadAccounts();
+}
+
+function showAccounts(data) {
+  state.accounts = data;
+  if (data.created) state.created = data.created;
+  if (parseRoute().name === 'accounts') $('#accounts-body').innerHTML = accountsBody();
+}
+
+async function loadAccounts() {
+  try {
+    showAccounts(await school('/admin/accounts'));
+  } catch (err) {
+    if (parseRoute().name === 'accounts' && !state.accounts) $('#accounts-body').innerHTML = `<div class="card"><p>${esc(err.message)}</p></div>`;
+  }
+}
+
+async function accountAction(path, body, done) {
+  try {
+    const data = await school(path, body);
+    showAccounts(data);
+    if (done) toast(typeof done === 'function' ? done(data) : done);
+    if (data.created) window.scrollTo({ top: 0, behavior: 'smooth' });
+  } catch (err) {
+    toast(err.message);
+  }
+}
+
+const loginText = (c) => `Your KS Glovebox login. Username: ${c.username}  Temporary password: ${c.password}  Open ${APP_URL} on your phone, sign in, then choose your own password.`;
+
+function smsLink(body) {
+  const b = encodeURIComponent(body);
+  return platform() === 'ios' ? `sms:&body=${b}` : `sms:?body=${b}`;
+}
+
+function accountsBody() {
+  const { accounts, notMoved } = state.accounts;
+  const meId = state.account?.id;
+  const iAmOwner = state.device.owner;
+  const c = state.created;
+  const createdCard = c ? `<section class="card created-card">
+      <h2 class="card-title">${c.reset ? `New temporary password for ${esc(c.name)}` : `${esc(c.name)}'s account is ready`}</h2>
+      <p>Give them this <strong>in person or by text</strong>. It's shown only now; they choose their own when they sign in.</p>
+      <p class="login-line">Username: <strong>${esc(c.username)}</strong><br>Temporary password: <strong class="mono">${esc(c.password)}</strong></p>
+      <div class="two">
+        <button class="btn btn-primary" data-action="copy-login">Copy</button>
+        <a class="btn" href="${esc(smsLink(loginText(c)))}">Text it</a>
+      </div>
+      <button class="link-btn" data-action="dismiss-created">Done, hide it</button>
+    </section>` : '';
+  const t = state.transfer;
+  const transferCard = t?.account ? `<section class="card transfer-card">
+      <h2 class="card-title">Pass master admin to ${esc(t.name)}?</h2>
+      <p>${esc(t.name)} becomes the master admin. You stay an admin, but only ${esc(t.name)} will be able to make admins or pass the role on.</p>
+      <label class="check"><input id="transfer-ok" type="checkbox"><span>I understand, and this is what I want.</span></label>
+      <div class="two">
+        <button id="transfer-btn" class="btn btn-primary" data-action="account-transfer-confirm" disabled>Pass it on</button>
+        <button class="btn" data-action="transfer-cancel">Cancel</button>
+      </div>
+    </section>` : '';
+  const now = Date.now();
+  const pills = (a) => [
+    a.role === 'owner' ? '<span class="pill pill-gold">Master admin</span>' : a.role === 'admin' ? '<span class="pill pill-gold">Admin</span>' : '',
+    a.status === 'disabled' ? '<span class="pill pill-red">Turned off</span>' : '',
+    a.locked > now ? '<span class="pill pill-red">Locked</span>' : '',
+    a.id === meId ? '<span class="pill">You</span>' : '',
+  ].join('');
+  const phoneLine = (a, p) => `<div class="session-line">
+      <span>${esc(p.label || 'A phone')} · used ${esc(whenLabel(p.last_used))}${p.push ? ' · pings on' : ''}</span>
+      ${a.role === 'owner' && !iAmOwner ? '' : `<button class="btn btn-small" data-action="end-session" data-id="${esc(p.id)}" data-name="${esc(a.name)}">Sign out</button>`}
+    </div>`;
+  const card = (a) => {
+    const protectedOwner = a.role === 'owner' && !iAmOwner;
+    const self = a.id === meId;
+    const buttons = [];
+    if (!protectedOwner) {
+      buttons.push(`<button class="btn" data-action="account-reset" data-id="${esc(a.id)}" data-name="${esc(a.name)}">Reset password</button>`);
+      if (a.status === 'disabled') buttons.push(`<button class="btn" data-action="account-enable" data-id="${esc(a.id)}" data-name="${esc(a.name)}">Turn on</button>`);
+      else if (!self && a.role !== 'owner') buttons.push(`<button class="btn btn-danger-soft" data-action="account-disable" data-id="${esc(a.id)}" data-name="${esc(a.name)}">Turn off</button>`);
+    }
+    const ownerButtons = iAmOwner && !self && a.role !== 'owner' && a.status === 'active' ? `<div class="two">
+        <button class="btn" data-action="account-role" data-id="${esc(a.id)}" data-role="${a.role === 'admin' ? 'instructor' : 'admin'}">${a.role === 'admin' ? 'Remove admin' : 'Make admin'}</button>
+        <button class="btn btn-outline" data-action="account-transfer-start" data-id="${esc(a.id)}" data-name="${esc(a.name)}">Make master admin</button>
+      </div>` : '';
+    return `<div class="card phone-card">
+      <div class="phone-name">${esc(a.name)} ${pills(a)}</div>
+      <div class="phone-meta">${esc(a.username)} · ${a.last_sign_in ? `last sign-in ${esc(whenLabel(a.last_sign_in))}` : 'hasn\'t signed in yet'}${a.last_seen ? ` · last used ${esc(whenLabel(a.last_seen))}` : ''}</div>
+      ${a.locked > now ? `<p class="fine">Too many wrong tries. Unlocks ${esc(whenLabel(a.locked))}, or reset the password to unlock now.</p>` : ''}
+      ${a.phones.length ? a.phones.map((p) => phoneLine(a, p)).join('') : `<div class="phone-meta">${a.status === 'disabled' ? '' : 'Not signed in on any phone'}</div>`}
+      ${buttons.length ? `<div class="two">${buttons.join('')}</div>` : ''}
+      ${ownerButtons}
+      ${a.phones.some((p) => p.push) ? `<button class="link-btn" data-action="account-ping" data-id="${esc(a.id)}" data-name="${esc(a.name)}">Send a test ping</button>` : ''}
+    </div>`;
+  };
+  return `${createdCard}${transferCard}
+    <section class="card">
+      <h2 class="card-title">New account</h2>
+      <label class="field"><span class="label">Name</span><input id="ac-name" maxlength="40" autocomplete="off" autocapitalize="words" placeholder="Sam K."></label>
+      <label class="field"><span class="label">Username</span><input id="ac-user" maxlength="40" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="firstname.l"></label>
+      ${iAmOwner ? '<label class="check"><input id="ac-admin" type="checkbox"><span>Make them an admin</span></label>' : ''}
+      <button class="btn btn-primary btn-block" data-action="account-create">Create account</button>
+      <p class="fine">The app makes a temporary password and shows it once, for you to hand over.</p>
+    </section>
+    <h2 class="list-title">Accounts</h2>
+    ${accounts.length ? `<div class="list">${accounts.map(card).join('')}</div>` : '<p class="empty-note">No accounts yet.</p>'}
+    <h2 class="list-title">Phones not on an account yet</h2>
+    ${notMoved.length
+      ? `<p class="fine">These phones still use the old approval. Make each person an account; when they sign in on that phone, it moves over and leaves this list.</p>
+         <div class="list">${notMoved.map((p) => `<div class="card phone-card"><div class="phone-name">${esc(p.name)}${p.owner ? ' <span class="pill pill-gold">Master admin</span>' : p.admin ? ' <span class="pill pill-gold">Admin</span>' : ''}</div>
+           <div class="phone-meta">${p.last_seen ? `Last used ${esc(whenLabel(p.last_seen))}` : 'Not used yet'}</div></div>`).join('')}</div>`
+      : '<p class="empty-note">Everyone has moved over.</p>'}`;
+}
+
+function createAccount() {
+  const name = ($('#ac-name')?.value || '').trim();
+  const username = ($('#ac-user')?.value || '').trim();
+  if (!name || !username) {
+    toast('Type a name and a username');
+    return;
+  }
+  accountAction('/admin/accounts/create', { name, username, role: $('#ac-admin')?.checked ? 'admin' : 'instructor' }, 'Account made. Hand over the password below.');
 }
 
 async function pasteSchoolKey() {
@@ -1752,6 +2171,7 @@ function wipeWarning() {
     '• Your settings and review card changes',
     '• Any breakdown you were in the middle of',
     "• This phone's approval for the school's AI (you'd ask to join again)",
+    '• Your sign-in on this phone, and breakdowns kept here for anyone else who signed in on it',
     '',
     "Nothing else on your phone is touched. This can't be undone.",
   ];
@@ -1768,6 +2188,11 @@ async function wipeApp() {
     return;
   }
   if (!confirm(wipeWarning())) return;
+  if (state.account) {
+    try {
+      await school('/auth/sign-out', {});
+    } catch { /* the session is forgotten here either way; it lapses on the server in 30 days */ }
+  }
   try {
     await db.clear('items');
     await db.clear('meta');
@@ -1779,6 +2204,9 @@ async function wipeApp() {
   forgetRoutes();
   state.settings = defaultSettings();
   state.device = defaultDevice();
+  state.account = null;
+  state.accounts = null;
+  state.created = null;
   state.phones = null;
   state.pendingCount = 0;
   state.draft = { raw: '', result: '', aiText: '', savedId: null };
@@ -1822,13 +2250,16 @@ async function restoreFrom(input) {
   const raw = Array.isArray(data.items) ? data.items : itemsFromOldBackup(data);
   const str = (v) => (typeof v === 'string' ? v : '');
   const num = (v) => (Number.isFinite(Number(v)) ? Number(v) : 0);
+  // Every note stored here, including ones hidden for another account: a restore never overwrites those.
+  const stored = new Map((await db.all('items')).map((i) => [i.id, i]));
+  const mine = (i) => !i.accountId || i.accountId === state.account?.id;
   const items = raw
     .filter((i) => i && str(i.id) && str(i.text).trim())
     .map((i) => ({
       id: i.id, title: str(i.title), text: i.text, raw: str(i.raw), pinned: !!i.pinned,
-      createdAt: num(i.createdAt), updatedAt: num(i.updatedAt),
+      createdAt: num(i.createdAt), updatedAt: num(i.updatedAt), ...(state.account ? { accountId: state.account.id } : {}),
     }))
-    .filter((i) => !state.items.has(i.id) || i.updatedAt > (state.items.get(i.id).updatedAt || 0));
+    .filter((i) => !stored.has(i.id) || (mine(stored.get(i.id)) && i.updatedAt > (stored.get(i.id).updatedAt || 0)));
   // A style only comes back if this phone hasn't set one, so a restore never overwrites yours.
   let styleRestored = false;
   if (styleIsSet(data.style) && !styleIsSet(state.settings.style)) {
@@ -1912,7 +2343,60 @@ const actions = {
   },
   'transfer-cancel': () => {
     state.transfer = null;
-    showPhones(state.phones);
+    if (parseRoute().name === 'accounts') showAccounts(state.accounts);
+    else showPhones(state.phones);
+  },
+  'sign-in': (el) => signIn(el),
+  'choose-password': (el) => choosePassword(el),
+  'choose-pin': (el) => choosePin(el),
+  unlock: (el) => unlockWithPin(el),
+  'sign-out': () => signOutHere(),
+  'sign-out-lock': async () => {
+    if (!confirm('Sign out, then sign in again with your username and password? Your saved breakdowns stay on this phone.')) return;
+    try {
+      await school('/auth/sign-out', {});
+    } catch { /* signed out here either way */ }
+    await signedOut('');
+  },
+  'account-create': () => createAccount(),
+  'account-reset': (el) => {
+    if (confirm(`Reset ${el.dataset.name}'s password? Every phone they're signed in on is signed out, and you get a new temporary password to give them.`)) {
+      accountAction('/admin/accounts/reset', { id: el.dataset.id }, 'New temporary password made');
+    }
+  },
+  'account-disable': (el) => {
+    if (confirm(`Turn off ${el.dataset.name}'s account? Every phone they're signed in on is signed out at once. Their notes stay on their phone.`)) {
+      accountAction('/admin/accounts/disable', { id: el.dataset.id }, `${el.dataset.name}'s account is off`);
+    }
+  },
+  'account-enable': (el) => accountAction('/admin/accounts/enable', { id: el.dataset.id }, `${el.dataset.name}'s account is on again. They sign in again.`),
+  'account-role': (el) => {
+    const admin = el.dataset.role === 'admin';
+    accountAction('/admin/accounts/role', { id: el.dataset.id, role: el.dataset.role }, admin ? "They're an admin now" : 'No longer an admin');
+  },
+  'end-session': (el) => {
+    if (confirm(`Sign ${el.dataset.name} out of that phone? They can sign in again with their password.`)) {
+      accountAction('/admin/sessions/end', { id: el.dataset.id }, 'That phone is signed out');
+    }
+  },
+  'account-ping': (el) => accountAction('/admin/accounts/ping', { id: el.dataset.id }, (d) => (d.sent ? `Test ping sent to ${el.dataset.name}` : `Couldn't deliver a ping to ${el.dataset.name}'s phone. They can turn pings off and on again.`)),
+  'account-transfer-start': (el) => {
+    state.transfer = { id: el.dataset.id, name: el.dataset.name, account: true };
+    showAccounts(state.accounts);
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  },
+  'account-transfer-confirm': async () => {
+    const t = state.transfer;
+    if (!t || !$('#transfer-ok')?.checked) return;
+    if (!confirm(`Pass master admin to ${t.name}?\n\nAfter this, only ${t.name} can make admins or pass it on. You can't take it back yourself.`)) return;
+    state.transfer = null;
+    await accountAction('/admin/accounts/transfer', { id: t.id, confirm: true }, `${t.name} is the master admin now`);
+    syncSchool({ force: true });
+  },
+  'copy-login': async () => toast((state.created && await copyText(loginText(state.created))) ? 'Copied. Paste it in a text to them.' : "Couldn't copy"),
+  'dismiss-created': () => {
+    state.created = null;
+    showAccounts(state.accounts);
   },
   'transfer-confirm': async () => {
     const t = state.transfer;
@@ -2030,6 +2514,14 @@ document.addEventListener('keydown', (e) => {
     e.preventDefault();
     actions['rt-geocode']();
   }
+  if (e.key === 'Enter' && e.target.id === 'si-pass') {
+    e.preventDefault();
+    signIn($('[data-action=sign-in]'));
+  }
+  if (e.key === 'Enter' && e.target.id === 'pin-enter') {
+    e.preventDefault();
+    unlockWithPin($('[data-action=unlock]'));
+  }
   if (e.key === 'Enter' && e.target.id === 'join-name') {
     e.preventDefault();
     joinSchool($('[data-action=join]'));
@@ -2091,12 +2583,24 @@ document.addEventListener('focusout', (e) => {
 });
 
 document.addEventListener('visibilitychange', () => {
-  if (document.hidden) saveDraft(true);
-  // Coming back to the app: see whether this phone was approved, or who's waiting for an admin.
-  else if (state.device.status === 'pending' || state.device.admin) syncSchool();
+  if (document.hidden) {
+    saveDraft(true);
+    markActive();
+  } else if (state.account && !state.account.needs && pinDue(lastActiveAt)) {
+    // Back after 12 hours or more in the background: same as opening it, the PIN first.
+    state.account.needs = 'pin';
+    saveAccount();
+    render();
+  } else if (state.account || state.device.status === 'pending' || state.device.admin) {
+    // Coming back to the app: see whether this phone was approved, or who's waiting for an admin.
+    syncSchool();
+  }
   syncWakeLock();
 });
-addEventListener('pagehide', () => saveDraft(true));
+addEventListener('pagehide', () => {
+  saveDraft(true);
+  markActive();
+});
 
 // ---------- pull down to reload ----------
 // The installed app has no browser bar, so dragging down from the top of any screen reloads it
@@ -2222,11 +2726,20 @@ async function start() {
     return;
   }
   try {
-    const [items, settings, draft, device] = await Promise.all([db.all('items'), db.getMeta('settings'), db.getMeta('draft'), db.getMeta('device')]);
-    items.forEach((i) => state.items.set(i.id, i));
+    const [settings, draft, device, account, lastActive] = await Promise.all([db.getMeta('settings'), db.getMeta('draft'), db.getMeta('device'), db.getMeta('account'), db.getMeta('lastActive')]);
     Object.assign(state.settings, settings || {});
     state.settings.style = normalizeStyle(state.settings.style); // phones from before styles existed
     Object.assign(state.device, device || {});
+    if (account?.session) {
+      state.account = account;
+      // Closed for 12 hours or more: the PIN before anything shows.
+      lastActiveAt = Number(lastActive) || 0;
+      if (!account.needs && pinDue(lastActiveAt)) state.account.needs = 'pin';
+      // Shown as signed in straight away, before the server answers (it can be offline).
+      Object.assign(state.device, { status: 'approved', name: account.name, admin: account.role !== 'instructor', owner: account.role === 'owner' });
+    }
+    await loadItems(); // the signed-in account's notes (accounts.js); everything else stays stored
+    markActive();
     if (draft && typeof draft.raw === 'string') state.draft = { raw: draft.raw, result: draft.result || '', aiText: draft.aiText || '', savedId: draft.savedId || null };
   } catch (err) {
     app.innerHTML = `<main class="view"><div class="card"><h2>Couldn't open your saved breakdowns</h2>

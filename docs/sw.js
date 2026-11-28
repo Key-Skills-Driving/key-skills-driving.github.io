@@ -1,12 +1,13 @@
 // Keeps the app working with no signal. Bump CACHE (and VERSION in app.js) on every release
 // so phones pick up the new files.
-const CACHE = 'lesson-notes-3.15.0';
+const CACHE = 'lesson-notes-3.16.0';
 const ASSETS = [
   './',
   'index.html',
   'styles.css',
   'app.js',
   'db.js',
+  'accounts.js',
   'ai.js',
   'review.js',
   'routes.js',
