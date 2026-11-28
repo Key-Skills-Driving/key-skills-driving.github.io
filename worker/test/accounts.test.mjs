@@ -185,6 +185,47 @@ test('a temporary password works for one sign-in, within 72 hours', async () => 
   assert.equal(ok.http, 200, ok.error);
 });
 
+test('a temporary-password session can only change the password, even on an admin account', async () => {
+  const w = await api('/admin/accounts/create', { body: { name: 'Wren', username: 'wren', role: 'admin' }, auth: ownerPhone });
+  assert.equal(w.http, 200, w.error);
+  const s = await api('/auth/sign-in', { body: { username: 'wren', password: w.created.password } });
+  assert.equal(s.needs, 'password');
+  const auth = session(s.session);
+  const blocked = [
+    ['/test-routes'], ['/admin/accounts'], ['/admin/phones'],
+    ['/admin/accounts/create', { name: 'Zed', username: 'zed', role: 'admin' }],
+    ['/admin/accounts/reset', { id: w.created.id }], ['/admin/accounts/role', { id: w.created.id, role: 'admin' }],
+    ['/admin/accounts/disable', { id: w.created.id }], ['/admin/role', { id: 'x', admin: true }],
+    ['/admin/approve', { id: 'x' }], ['/admin/key', { key: 'AIzaFake' }], ['/admin/push', { subscription: null }],
+    ['/push', { subscription: null }], ['/breakdown', { raw: 'notes' }], ['/modify', { raw: 'a', current: 'b', change: 'c' }],
+    ['/route', { points: [[33.3, -111.9], [33.31, -111.91]] }], ['/geocode', { text: '6909 W Ray Rd' }],
+    ['/test-routes', { name: 'x', route: {} }], ['/test-routes/delete', { id: 'x' }], ['/join', { name: 'x' }],
+  ];
+  for (const [path, body] of blocked) {
+    const r = await api(path, { body, auth });
+    assert.equal(r.http, 401, `${path} must be refused, got ${r.http}`);
+    assert.equal(r.code, 'needs-password', path);
+  }
+  assert.equal((await api('/auth/pin-set', { body: { pin: '582941' }, auth })).http, 403, 'no PIN before the password');
+  assert.equal((await api('/admin/accounts', { auth: ownerPhone })).accounts.some((a) => a.username === 'zed'), false, 'nothing was made');
+  assert.equal((await api('/me', { auth })).needs, 'password', '/me still answers');
+  assert.equal((await api('/auth/password', { body: { password: 'a bird sings at sunrise' }, auth })).needs, 'pin-set');
+});
+
+test('a temporary password still works just before 72 hours', async () => {
+  const y = await api('/admin/accounts/create', { body: { name: 'Yara', username: 'yara' }, auth: ownerPhone });
+  const ok = await api('/auth/sign-in', { body: { username: 'yara', password: y.created.password }, at: clock + 71 * HOUR });
+  assert.equal(ok.http, 200, ok.error);
+});
+
+test('two sign-ins with the same temporary password sent at once: only one gets in', async () => {
+  const x = await api('/admin/accounts/create', { body: { name: 'Xan', username: 'xan' }, auth: ownerPhone });
+  const at = clock + 2 * MIN;
+  const replies = await Promise.all([0, 1, 2].map(() => api('/auth/sign-in', { body: { username: 'xan', password: x.created.password }, at })));
+  assert.equal(replies.filter((r) => r.http === 200).length, 1, replies.map((r) => r.http).join(','));
+  assert.ok(replies.filter((r) => r.http !== 200).every((r) => r.code === 'temp-expired'));
+});
+
 test('guesses sent side by side are all counted: at most 5 get checked', async () => {
   const ip = '198.51.100.7';
   const replies = await Promise.all(Array.from({ length: 10 }, () => api('/auth/sign-in', { body: { username: 'tess', password: 'a wrong guess here' }, ip, at: clock + MIN })));
@@ -526,6 +567,47 @@ test('20 wrong tries in an hour from one connection blocks it from signing in', 
   clock += 61 * MIN;
   const ok = await api('/auth/sign-in', { body: { username: 'sam.k', password: 'a brand new phrase here' }, ip });
   assert.equal(ok.http, 200);
+});
+
+test('wrong tries from one connection sent all at once are still capped at 20 checked', async () => {
+  const ip = '203.0.113.77';
+  const at = clock + MIN;
+  // 30 guesses at 10 usernames (3 each, so no username lockout), all at the same moment.
+  const replies = await Promise.all(Array.from({ length: 30 }, (_, i) => api('/auth/sign-in', { body: { username: `burst${i % 10}`, password: 'wrong password' }, ip, at })));
+  const checked = replies.filter((r) => r.code === 'wrong').length;
+  assert.ok(checked <= 20, `${checked} were checked; the rest should be blocked`);
+  assert.equal((await api('/auth/sign-in', { body: { username: 'sam.k', password: 'a brand new phrase here' }, ip, at })).code, 'blocked');
+});
+
+test('nobody but the master admin can make an admin, by any route', async () => {
+  const at = clock + 2 * MIN;
+  // Two days passed in the tests above, so each phone unlocks with its PIN first.
+  for (const [auth, pin] of [[earlie, '730193'], [eli, '482915'], [sam, '271828']]) {
+    assert.equal((await api('/auth/pin', { body: { pin }, auth, at })).needs, '', 'unlocked');
+  }
+  const list = await api('/admin/accounts', { auth: earlie, at });
+  const samAcct = list.accounts.find((a) => a.username === 'sam.k');
+  // An instructor account: no admin area at all.
+  assert.equal((await api('/admin/accounts/role', { body: { id: samAcct.id, role: 'admin' }, auth: sam, at })).http, 403);
+  assert.equal((await api('/admin/accounts/create', { body: { name: 'Nia', username: 'nia', role: 'admin' }, auth: sam, at })).http, 403);
+  // A plain (non-admin) old-style phone.
+  const plain = device();
+  await api('/join', { body: { name: 'Plain phone' }, auth: plain, at });
+  const pid = (await api('/admin/phones', { auth: earlie, at })).phones.find((p) => p.name === 'Plain phone').id;
+  await api('/admin/approve', { body: { id: pid }, auth: earlie, at });
+  assert.equal((await api('/admin/role', { body: { id: pid, admin: true }, auth: plain, at })).http, 403, 'a phone cannot promote itself');
+  assert.equal((await api('/admin/claim', { body: { name: 'Me' }, auth: plain, at })).http, 403);
+  // An admin (not master): refused on every promote route.
+  assert.equal((await api('/admin/accounts/role', { body: { id: samAcct.id, role: 'admin' }, auth: eli, at })).http, 403);
+  assert.equal((await api('/admin/role', { body: { id: pid, admin: true }, auth: eli, at })).http, 403);
+  assert.equal((await api('/admin/accounts/transfer', { body: { id: samAcct.id, confirm: true }, auth: eli, at })).http, 403);
+  const after = await api('/admin/accounts', { auth: earlie, at });
+  assert.equal(after.accounts.find((a) => a.id === samAcct.id).role, 'instructor');
+  assert.equal((await api('/admin/phones', { auth: earlie, at })).phones.find((p) => p.id === pid).admin, false);
+  // The master admin can.
+  const ok = await api('/admin/accounts/role', { body: { id: samAcct.id, role: 'admin' }, auth: earlie, at });
+  assert.equal(ok.accounts.find((a) => a.id === samAcct.id).role, 'admin');
+  await api('/admin/accounts/role', { body: { id: samAcct.id, role: 'instructor' }, auth: earlie, at });
 });
 
 test('the daily clean-up runs', async () => {
