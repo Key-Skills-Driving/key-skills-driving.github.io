@@ -11,7 +11,7 @@ import {
 } from './routes.js';
 
 // Bump together with CACHE in sw.js on every release.
-const VERSION = '3.16.2';
+const VERSION = '3.17.0';
 
 const AI_APPS = {
   chatgpt: { label: 'ChatGPT', url: 'https://chatgpt.com/' },
@@ -333,6 +333,7 @@ async function signIn(button) {
     markActive();
     state.phones = null;
     state.accounts = null;
+    state.accountFor = null;
     go('/', true);
     if (!state.account.needs) toast(`Signed in as ${state.account.name}`);
   } catch (err) {
@@ -1801,7 +1802,8 @@ async function phoneAction(path, body, done) {
 function phonesBody() {
   const { phones, keySet } = state.phones;
   const waiting = phones.filter((p) => p.status === 'pending');
-  const approved = phones.filter((p) => p.status === 'approved');
+  // Phones that moved to an account stay listed, with it, so admins can see whose each phone is.
+  const approved = phones.filter((p) => p.status === 'approved' || p.status === 'moved');
   const me = state.device.id;
   const iAmOwner = state.device.owner;
   const tags = (p) => `${p.owner ? '<span class="pill pill-gold">Master admin</span>' : p.admin ? '<span class="pill pill-gold">Admin</span>' : ''}${p.id === me ? '<span class="pill">This phone</span>' : ''}`;
@@ -1824,10 +1826,21 @@ function phonesBody() {
         <button class="btn" data-action="remove-phone" data-id="${esc(p.id)}" data-name="${esc(p.name)}" data-pending="1">Decline</button>
       </div>
     </div>`;
+  // The phone's account (made from this card, signed in on it, or same name), or a button to make one.
+  const accountPart = (p) => {
+    const a = p.account;
+    if (!a) return `<button class="btn btn-block btn-outline" data-action="phone-create-account" data-id="${esc(p.id)}" data-name="${esc(p.name)}">Create account</button>`;
+    const signIn = a.status === 'disabled' ? 'turned off' : p.status === 'moved' ? `signed in on this phone${a.last_sign_in ? `, last sign-in ${whenLabel(a.last_sign_in)}` : ''}`
+      : a.last_sign_in ? `last sign-in ${whenLabel(a.last_sign_in)}, not on this phone yet` : "hasn't signed in yet";
+    return `<div class="account-badge${a.status === 'disabled' ? ' off' : ''}">Account: ${esc(a.username)}</div>
+      <div class="phone-meta">${esc(signIn)}</div>
+      ${p.status === 'approved' ? `<button class="link-btn" data-action="phone-unlink" data-id="${esc(p.id)}" data-name="${esc(p.name)}" data-user="${esc(a.username)}">Not their account? Unlink</button>` : ''}`;
+  };
   const approvedCard = (p) => `<div class="card phone-card">
       <div class="phone-name">${esc(p.name)} ${tags(p)}</div>
-      <div class="phone-meta">${p.last_seen ? `Last used ${esc(whenLabel(p.last_seen))}` : 'Not used yet'}</div>
-      ${p.id === me || p.owner ? '' : `<div class="two">
+      ${p.status === 'moved' ? '' : `<div class="phone-meta">${p.last_seen ? `Last used ${esc(whenLabel(p.last_seen))}` : 'Not used yet'}</div>`}
+      ${accountPart(p)}
+      ${p.id === me || p.owner || p.status === 'moved' ? '' : `<div class="two">
         <button class="btn" data-action="toggle-admin" data-id="${esc(p.id)}" data-admin="${p.admin ? '0' : '1'}">${p.admin ? 'Remove admin' : 'Make admin'}</button>
         <button class="btn btn-danger-soft" data-action="remove-phone" data-id="${esc(p.id)}" data-name="${esc(p.name)}">Remove</button>
       </div>${iAmOwner && !state.account ? `<button class="btn btn-block btn-outline" data-action="transfer-start" data-id="${esc(p.id)}" data-name="${esc(p.name)}">Make master admin</button>` : ''}`}
@@ -1899,6 +1912,7 @@ function accountsBody() {
   const c = state.created;
   const createdCard = c ? `<section class="card created-card">
       <h2 class="card-title">${c.reset ? `New temporary password for ${esc(c.name)}` : `${esc(c.name)}'s account is ready`}</h2>
+      ${c.phone ? `<p class="ok-line">Linked to the phone "${esc(c.phone)}". When they sign in there, it moves over to the account.</p>` : ''}
       <p>Give them this <strong>in person or by text</strong>. It's shown only now; they choose their own when they sign in.</p>
       <p class="login-line">Username: <strong>${esc(c.username)}</strong><br>Temporary password: <strong class="mono">${esc(c.password)}</strong></p>
       <div class="two">
@@ -1946,16 +1960,20 @@ function accountsBody() {
       <div class="phone-meta">${esc(a.username)} · ${a.last_sign_in ? `last sign-in ${esc(whenLabel(a.last_sign_in))}` : 'hasn\'t signed in yet'}${a.last_seen ? ` · last used ${esc(whenLabel(a.last_seen))}` : ''}</div>
       ${a.locked > now ? `<p class="fine">Too many wrong tries. Unlocks ${esc(whenLabel(a.locked))}, or reset the password to unlock now.</p>` : ''}
       ${a.phones.length ? a.phones.map((p) => phoneLine(a, p)).join('') : `<div class="phone-meta">${a.status === 'disabled' ? '' : 'Not signed in on any phone'}</div>`}
+      ${(a.linkedPhones || []).map((p) => `<div class="phone-meta">Linked phone: <strong>${esc(p.name)}</strong> · ${p.signedIn ? 'signed in there' : 'not signed in there yet'}</div>`).join('')}
       ${buttons.length ? `<div class="two">${buttons.join('')}</div>` : ''}
       ${ownerButtons}
       ${a.phones.some((p) => p.push) ? `<button class="link-btn" data-action="account-ping" data-id="${esc(a.id)}" data-name="${esc(a.name)}">Send a test ping</button>` : ''}
     </div>`;
   };
+  // Opened from a phone's "Create account" button: prefilled, and the new account is linked to that phone.
+  const f = state.accountFor;
   return `${createdCard}${transferCard}
     <section class="card">
-      <h2 class="card-title">New account</h2>
-      <label class="field"><span class="label">Name</span><input id="ac-name" maxlength="40" autocomplete="off" autocapitalize="words" placeholder="Sam K."></label>
-      <label class="field"><span class="label">Username</span><input id="ac-user" maxlength="40" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="firstname.l"></label>
+      <h2 class="card-title">${f ? `New account for the phone "${esc(f.name)}"` : 'New account'}</h2>
+      ${f ? `<p class="fine">It's linked to that phone. <button class="link-btn" data-action="account-for-clear">Not for a phone</button></p>` : ''}
+      <label class="field"><span class="label">Name</span><input id="ac-name" maxlength="40" autocomplete="off" autocapitalize="words" placeholder="Sam K." value="${f ? esc(f.name) : ''}"></label>
+      <label class="field"><span class="label">Username</span><input id="ac-user" maxlength="40" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="firstname.l" value="${f ? esc(f.username) : ''}"></label>
       ${iAmOwner ? '<label class="check"><input id="ac-admin" type="checkbox"><span>Make them an admin</span></label>' : ''}
       <button class="btn btn-primary btn-block" data-action="account-create">Create account</button>
       <p class="fine">The app makes a temporary password and shows it once, for you to hand over.</p>
@@ -1966,7 +1984,8 @@ function accountsBody() {
     ${notMoved.length
       ? `<p class="fine">These phones still use the old approval. Make each person an account; when they sign in on that phone, it moves over and leaves this list.</p>
          <div class="list">${notMoved.map((p) => `<div class="card phone-card"><div class="phone-name">${esc(p.name)}${p.owner ? ' <span class="pill pill-gold">Master admin</span>' : p.admin ? ' <span class="pill pill-gold">Admin</span>' : ''}</div>
-           <div class="phone-meta">${p.last_seen ? `Last used ${esc(whenLabel(p.last_seen))}` : 'Not used yet'}</div></div>`).join('')}</div>`
+           <div class="phone-meta">${p.last_seen ? `Last used ${esc(whenLabel(p.last_seen))}` : 'Not used yet'}</div>
+           ${p.account ? `<div class="account-badge">Account: ${esc(p.account)}</div>` : `<button class="btn btn-block btn-outline" data-action="phone-create-account" data-id="${esc(p.id)}" data-name="${esc(p.name)}">Create account</button>`}</div>`).join('')}</div>`
       : '<p class="empty-note">Everyone has moved over.</p>'}`;
 }
 
@@ -1977,8 +1996,20 @@ function createAccount() {
     toast('Type a name and a username');
     return;
   }
-  accountAction('/admin/accounts/create', { name, username, role: $('#ac-admin')?.checked ? 'admin' : 'instructor' }, 'Account made. Hand over the password below.');
+  const phoneId = state.accountFor?.id;
+  accountAction('/admin/accounts/create', { name, username, role: $('#ac-admin')?.checked ? 'admin' : 'instructor', ...(phoneId ? { phoneId } : {}) }, (d) => {
+    state.accountFor = null;
+    state.phones = null; // the Phones list reloads with the new link
+    showAccounts(d);
+    return 'Account made. Hand over the password below.';
+  });
 }
+
+// "Pat (iPad)" -> "pat": a starting guess the admin can change.
+const usernameFor = (name) => {
+  const u = String(name).toLowerCase().replace(/\([^)]*\)/g, ' ').trim().replace(/\s+/g, '.').replace(/[^a-z0-9._-]/g, '').replace(/^[._-]+/, '');
+  return u.length >= 2 ? u.slice(0, 40) : '';
+};
 
 async function pasteSchoolKey() {
   let text = '';
@@ -2360,6 +2391,21 @@ const actions = {
     await signedOut('');
   },
   'account-create': () => createAccount(),
+  'phone-create-account': (el) => {
+    state.accountFor = { id: el.dataset.id, name: el.dataset.name, username: usernameFor(el.dataset.name) };
+    if (parseRoute().name === 'accounts') showAccounts(state.accounts);
+    else go('/accounts');
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  },
+  'account-for-clear': () => {
+    state.accountFor = null;
+    showAccounts(state.accounts);
+  },
+  'phone-unlink': (el) => {
+    if (confirm(`Unlink ${el.dataset.user} from the phone "${el.dataset.name}"? The account and the phone both keep working; you can make or link the right account after.`)) {
+      phoneAction('/admin/phones/unlink', { id: el.dataset.id }, 'Unlinked');
+    }
+  },
   'account-reset': (el) => {
     if (confirm(`Reset ${el.dataset.name}'s password? Every phone they're signed in on is signed out, and you get a new temporary password to give them.`)) {
       accountAction('/admin/accounts/reset', { id: el.dataset.id }, 'New temporary password made');

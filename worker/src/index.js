@@ -125,6 +125,7 @@ async function handle(request, env, ctx, now) {
     case 'GET /admin/phones': await requireAdmin(phone); return listPhones(env);
     case 'POST /admin/approve': await requireAdmin(phone); return setStatus(env, input.id, 'approved');
     case 'POST /admin/remove': await requireAdmin(phone); return removePhone(env, phone, input.id);
+    case 'POST /admin/phones/unlink': await requireAdmin(phone); await acc.unlinkPhone(env, who, input, now); return listPhones(env);
     case 'POST /admin/role': await requireAdmin(phone); return setAdmin(env, phone, input.id, !!input.admin);
     case 'POST /admin/transfer': await requireAdmin(phone); return transferOwner(env, phone, input.id, input.confirm);
     case 'POST /admin/key': await requireAdmin(phone); return saveKey(env, input.key);
@@ -410,9 +411,21 @@ async function requireAdmin(phone) {
   if (!phone.row?.admin || phone.row.status !== 'approved') throw new Refusal(403, 'Only an admin can do that.');
 }
 
+// Phones that moved to an account are listed too, with that account, so admins see whose each phone is.
 async function listPhones(env) {
-  const { results } = await env.DB.prepare("SELECT id, name, status, admin, owner, created_at, approved_at, last_seen FROM phones WHERE status NOT IN ('removed', 'moved') ORDER BY status = 'pending' DESC, owner DESC, created_at DESC").all();
-  return { phones: results.map((p) => ({ ...p, admin: !!p.admin, owner: !!p.owner })), keySet: !!(await schoolKey(env)) };
+  await acc.autoLinkPhones(env, Date.now());
+  const { results } = await env.DB.prepare(`SELECT p.id, p.name, p.status, p.admin, p.owner, p.created_at, p.approved_at, p.last_seen,
+      a.id AS account_id, a.username, a.status AS account_status, a.last_sign_in
+    FROM phones p LEFT JOIN accounts a ON a.id = p.account_id
+    WHERE p.status = 'pending' OR p.status = 'approved' OR (p.status = 'moved' AND a.id IS NOT NULL)
+    ORDER BY p.status = 'pending' DESC, p.owner DESC, p.created_at DESC`).all();
+  const phones = results.map(({ account_id, username, account_status, last_sign_in, ...p }) => ({
+    ...p,
+    admin: !!p.admin,
+    owner: !!p.owner,
+    account: account_id ? { id: account_id, username, status: account_status, last_sign_in } : null,
+  }));
+  return { phones, keySet: !!(await schoolKey(env)) };
 }
 
 async function isOwner(env, id) {

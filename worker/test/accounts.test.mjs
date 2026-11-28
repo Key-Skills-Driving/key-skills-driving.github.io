@@ -77,6 +77,7 @@ async function firstSignIn(username, temp, password, pin, extra = {}) {
 
 const ownerPhone = device();
 const eliPhone = device();
+const patOld = device(); // Pat's old-style phone, approved late in the run
 let eliTemp;
 let earlieTemp;
 let eli; // Eli's session
@@ -312,16 +313,58 @@ test('sessions end after 30 days unused, and after 90 days however often used', 
 });
 
 test('old phone approval keeps working alongside accounts', async () => {
-  const newPhone = device();
+  const newPhone = patOld;
   await api('/join', { body: { name: 'Pat' }, auth: newPhone });
   const phones = await api('/admin/phones', { auth: earlie });
-  assert.ok(!phones.phones.some((p) => p.status === 'moved'), 'moved phones leave the phones list');
+  const moved = phones.phones.filter((p) => p.status === 'moved');
+  assert.ok(moved.length && moved.every((p) => p.account?.username), 'moved phones are listed with their account');
   const pat = phones.phones.find((p) => p.name === 'Pat');
   await api('/admin/approve', { body: { id: pat.id }, auth: earlie });
   assert.equal((await api('/me', { auth: newPhone })).status, 'approved');
   assert.equal((await api('/test-routes', { auth: newPhone })).http, 200);
   const list = await api('/admin/accounts', { auth: eli });
   assert.deepEqual(list.notMoved.map((p) => p.name), ['Pat']);
+});
+
+test("an account made from a phone's card is linked to it; name matches link too; sign-in there moves it", async () => {
+  const patPhone = device();
+  await api('/join', { body: { name: 'Pat (iPad)' }, auth: patPhone });
+  let phones = await api('/admin/phones', { auth: eli });
+  const ipad = phones.phones.find((p) => p.name === 'Pat (iPad)');
+  await api('/admin/approve', { body: { id: ipad.id }, auth: eli });
+  const pat = phones.phones.find((p) => p.name === 'Pat');
+  assert.equal(pat.account, null, 'no account yet');
+
+  const made = await api('/admin/accounts/create', { body: { name: 'Pat', username: 'pat', phoneId: pat.id }, auth: eli });
+  assert.equal(made.http, 200, made.error);
+  assert.equal(made.created.phone, 'Pat');
+  assert.match(made.created.password, /^[a-z2-9]{4}-[a-z2-9]{4}-[a-z2-9]{4}$/);
+  const acct = made.accounts.find((a) => a.username === 'pat');
+  // The iPad was matched by name ("Pat (iPad)" = "Pat").
+  assert.deepEqual(acct.linkedPhones.map((p) => [p.name, p.signedIn]), [['Pat', false], ['Pat (iPad)', false]]);
+  assert.equal(made.notMoved.find((p) => p.name === 'Pat').account, 'pat');
+  const twice = await api('/admin/accounts/create', { body: { name: 'Pat', username: 'pat2', phoneId: pat.id }, auth: eli });
+  assert.equal(twice.http, 409, 'a linked phone gets no second account');
+
+  phones = await api('/admin/phones', { auth: eli });
+  assert.equal(phones.phones.find((p) => p.id === pat.id).account.username, 'pat');
+  assert.equal(phones.phones.find((p) => p.id === pat.id).status, 'approved', 'still works until Pat signs in');
+  assert.equal((await api('/test-routes', { auth: patOld })).http, 200);
+
+  // Unlinking a wrong guess sticks: the name match doesn't link it again.
+  const un = await api('/admin/phones/unlink', { body: { id: ipad.id }, auth: eli });
+  assert.equal(un.phones.find((p) => p.id === ipad.id).account, null);
+  assert.equal((await api('/admin/phones', { auth: eli })).phones.find((p) => p.id === ipad.id).account, null);
+
+  // Pat signs in on the phone: it moves and stays listed with the account and last sign-in.
+  const s = await api('/auth/sign-in', { body: { username: 'pat', password: made.created.password }, auth: patOld });
+  assert.equal(s.http, 200, s.error);
+  assert.equal(s.linked, true);
+  phones = await api('/admin/phones', { auth: eli });
+  const after = phones.phones.find((p) => p.id === pat.id);
+  assert.equal(after.status, 'moved');
+  assert.equal(after.account.username, 'pat');
+  assert.ok(after.account.last_sign_in);
 });
 
 test('pings: an account turns them on per phone; admins can send a test ping', async () => {

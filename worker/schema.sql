@@ -15,7 +15,8 @@ CREATE TABLE IF NOT EXISTS phones (
   day TEXT,
   day_count INTEGER NOT NULL DEFAULT 0,
   push TEXT, -- an admin's notification subscription (JSON), if they turned notifications on
-  account_id TEXT -- set when the phone signed in to an account (status becomes 'moved')
+  account_id TEXT, -- whose phone: set at sign-in on it (status becomes 'moved'), from its card, or by name match
+  no_auto_link INTEGER NOT NULL DEFAULT 0 -- 1 after an admin unlinked it: don't match it by name again
 );
 
 -- The school's Gemini key, set by an admin from the app. Never sent back out.

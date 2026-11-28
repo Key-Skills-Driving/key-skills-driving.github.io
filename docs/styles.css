@@ -541,6 +541,19 @@ mark { padding: 0 1px; border-radius: 3px; background: var(--gold-soft); color: 
 .pin-input { font-size: 24px; letter-spacing: 0.4em; text-align: center; }
 .pill-red { background: color-mix(in srgb, var(--danger) 16%, transparent); color: var(--danger); }
 .session-line { display: flex; align-items: center; justify-content: space-between; gap: 10px; color: var(--ink-3); font-size: 14px; }
+.account-badge {
+  display: inline-block;
+  margin: 6px 0 2px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--good) 16%, transparent);
+  color: var(--good);
+  font-size: 14px;
+  font-weight: 700;
+  overflow-wrap: anywhere;
+}
+.account-badge.off { background: color-mix(in srgb, var(--danger) 16%, transparent); color: var(--danger); }
+.phone-card .btn-block, .phone-card .link-btn { margin-top: 8px; }
 .created-card { margin-bottom: 14px; border: 2px solid var(--gold); }
 .created-card p { margin: 0 0 10px; }
 .login-line { font-size: 17px; line-height: 1.6; }

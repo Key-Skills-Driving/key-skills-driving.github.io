@@ -226,7 +226,9 @@ export async function signIn(env, ctx, request, input, phone, now) {
 
 async function linkPhone(env, phone, acct, sid, now) {
   const p = phone?.row;
-  if (!p || p.status !== 'approved' || p.account_id) return false;
+  // A phone an admin linked ahead (status still 'approved') moves to whichever account signs in on it:
+  // signing in there is the surest sign of whose phone it is.
+  if (!p || p.status !== 'approved') return false;
   let role = acct.role;
   if (p.owner) role = 'owner';
   else if (p.admin && role === 'instructor') role = 'admin';
@@ -326,21 +328,58 @@ function mayManage(who, t) {
   if (t.role === 'owner' && !isOwnerCaller(who)) throw new Refusal(403, "Only the master admin can change the master admin's account.");
 }
 
+// ---------- phones linked to accounts ----------
+// phones.account_id says whose phone it is. It's set when someone signs in on the phone (status 'moved'),
+// when an admin makes the account from the phone's card, or here: an approved phone with no account is
+// linked to the one active account with the same name ("Eli (PC)" counts as "Eli"). An admin's Unlink
+// stops the guessing for that phone.
+const baseName = (s) => String(s || '').replace(/\s*\([^)]*\)\s*$/, '').trim().toLowerCase();
+
+export async function autoLinkPhones(env, now) {
+  const phones = (await env.DB.prepare("SELECT id, name FROM phones WHERE status = 'approved' AND account_id IS NULL AND no_auto_link = 0").all()).results;
+  if (!phones.length) return;
+  const accounts = (await env.DB.prepare("SELECT id, name FROM accounts WHERE status = 'active'").all()).results;
+  const steps = [];
+  for (const p of phones) {
+    const hits = accounts.filter((a) => baseName(a.name) && baseName(a.name) === baseName(p.name));
+    if (hits.length !== 1) continue;
+    steps.push(
+      env.DB.prepare('UPDATE phones SET account_id = ? WHERE id = ? AND account_id IS NULL').bind(hits[0].id, p.id),
+      env.DB.prepare('INSERT INTO access_log (at, actor, action, target, details) VALUES (?, ?, ?, ?, ?)')
+        .bind(now, 'server', 'phone-linked', `phone:${p.id}`, `${p.name}, same name as account ${hits[0].id}`.slice(0, 300)),
+    );
+  }
+  if (steps.length) await env.DB.batch(steps);
+}
+
+// Undo a link on a phone nobody has signed in on yet (a wrong name match, or the wrong card tapped).
+export async function unlinkPhone(env, who, input, now) {
+  const p = await env.DB.prepare('SELECT id, name, status, account_id FROM phones WHERE id = ?').bind(String(input.id || '')).first();
+  if (!p || p.status !== 'approved') throw new Refusal(404, 'That phone is no longer on the list.');
+  await env.DB.prepare('UPDATE phones SET account_id = NULL, no_auto_link = 1 WHERE id = ?').bind(p.id).run();
+  await log(env, now, actorOf(who), 'phone-unlinked', `phone:${p.id}`, `${p.name}, was ${p.account_id || 'none'}`);
+}
+
 export async function listAccounts(env, now) {
+  await autoLinkPhones(env, now);
   const accounts = (await env.DB.prepare(`SELECT id, username, name, role, status, must_change, created_at, last_sign_in, last_seen
     FROM accounts ORDER BY role = 'owner' DESC, role = 'admin' DESC, name COLLATE NOCASE`).all()).results;
   const sessions = (await env.DB.prepare('SELECT id, account_id, label, created_at, last_used, pin_hash IS NOT NULL AS pin, push IS NOT NULL AS push FROM sessions ORDER BY last_used DESC').all()).results
     .filter((s) => now - s.last_used <= SESSION_IDLE && now - s.created_at <= SESSION_MAX);
   const locks = new Map((await env.DB.prepare('SELECT username, until FROM lockouts WHERE until > ?').bind(now).all()).results.map((l) => [l.username, l.until]));
   // Old-style approved phones whose owner hasn't signed in to an account on them yet.
-  const notMoved = (await env.DB.prepare("SELECT id, name, admin, owner, last_seen FROM phones WHERE status = 'approved' ORDER BY name COLLATE NOCASE").all()).results
-    .map((p) => ({ ...p, admin: !!p.admin, owner: !!p.owner }));
+  const notMoved = (await env.DB.prepare(`SELECT p.id, p.name, p.admin, p.owner, p.last_seen, a.username AS account
+    FROM phones p LEFT JOIN accounts a ON a.id = p.account_id WHERE p.status = 'approved' ORDER BY p.name COLLATE NOCASE`).all()).results
+    .map((p) => ({ ...p, admin: !!p.admin, owner: !!p.owner, account: p.account || '' }));
+  // The old-style phones each account is linked to, signed in there ('moved') or not yet ('approved').
+  const linked = (await env.DB.prepare("SELECT id, name, status, account_id FROM phones WHERE account_id IS NOT NULL AND status IN ('approved', 'moved') ORDER BY name COLLATE NOCASE").all()).results;
   return {
     accounts: accounts.map((a) => ({
       ...a,
       must_change: !!a.must_change,
       locked: locks.get(a.username) || 0,
       phones: sessions.filter((s) => s.account_id === a.id).map(({ account_id: _, ...s }) => ({ ...s, pin: !!s.pin, push: !!s.push })),
+      linkedPhones: linked.filter((p) => p.account_id === a.id).map((p) => ({ id: p.id, name: p.name, signedIn: p.status === 'moved' })),
     })),
     notMoved,
   };
@@ -355,14 +394,25 @@ export async function createAccount(env, who, input, now) {
   if (await env.DB.prepare('SELECT 1 FROM accounts WHERE username = ?').bind(username).first()) throw new Refusal(409, 'That username is taken. Try adding a number or another letter.');
   const count = await env.DB.prepare('SELECT COUNT(*) AS n FROM accounts').first();
   if (count.n >= 200) throw new Refusal(409, 'There are already 200 accounts. Turn off old ones first.');
+  // Made from an approved phone's card (Phones screen): that phone is linked to the new account.
+  let phone = null;
+  if (input.phoneId) {
+    phone = await env.DB.prepare('SELECT id, name, status, account_id FROM phones WHERE id = ?').bind(String(input.phoneId)).first();
+    if (!phone || phone.status !== 'approved') throw new Refusal(404, 'That phone is no longer on the list.');
+    if (phone.account_id) throw new Refusal(409, 'That phone already has an account. Unlink it on the Phones screen first.');
+  }
   const id = randomHex(16);
   const password = tempPassword();
   await env.DB.prepare('INSERT INTO accounts (id, username, name, role, status, password_hash, must_change, created_at, created_by) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)')
     .bind(id, username, name, role, 'active', await hashSecret(password), now, actorOf(who)).run();
+  if (phone) {
+    await env.DB.prepare('UPDATE phones SET account_id = ? WHERE id = ?').bind(id, phone.id).run();
+    await log(env, now, actorOf(who), 'phone-linked', `phone:${phone.id}`, `${phone.name}, account made from the phone`);
+  }
   // A brand-new username starts with a clean slate, even if someone guessed at it before.
   await env.DB.prepare('INSERT INTO lockouts (username, until) VALUES (?, ?) ON CONFLICT(username) DO UPDATE SET until = excluded.until').bind(username, now).run();
   await log(env, now, actorOf(who), 'account-create', id, `${username}, ${role}`);
-  return { ...(await listAccounts(env, now)), created: { id, username, name, password } };
+  return { ...(await listAccounts(env, now)), created: { id, username, name, password, phone: phone?.name || '' } };
 }
 
 export async function resetPassword(env, who, input, now) {
