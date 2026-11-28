@@ -11,7 +11,7 @@ import {
 } from './routes.js';
 
 // Bump together with CACHE in sw.js on every release.
-const VERSION = '3.16.1';
+const VERSION = '3.16.2';
 
 const AI_APPS = {
   chatgpt: { label: 'ChatGPT', url: 'https://chatgpt.com/' },
@@ -1884,7 +1884,8 @@ async function accountAction(path, body, done) {
   }
 }
 
-const loginText = (c) => `Your KS Glovebox login. Username: ${c.username}  Temporary password: ${c.password}  Open ${APP_URL} on your phone, sign in, then choose your own password.`;
+// Copy and Text it both give only the temporary password, dashes kept (Eli, 2026-11-27).
+const tempPassword = (c) => String(c.password).replace(/\s+/g, '');
 
 function smsLink(body) {
   const b = encodeURIComponent(body);
@@ -1902,7 +1903,7 @@ function accountsBody() {
       <p class="login-line">Username: <strong>${esc(c.username)}</strong><br>Temporary password: <strong class="mono">${esc(c.password)}</strong></p>
       <div class="two">
         <button class="btn btn-primary" data-action="copy-login">Copy</button>
-        <a class="btn" href="${esc(smsLink(loginText(c)))}">Text it</a>
+        <a class="btn" href="${esc(smsLink(tempPassword(c)))}">Text it</a>
       </div>
       <button class="link-btn" data-action="dismiss-created">Done, hide it</button>
     </section>` : '';
@@ -2393,8 +2394,7 @@ const actions = {
     await accountAction('/admin/accounts/transfer', { id: t.id, confirm: true }, `${t.name} is the master admin now`);
     syncSchool({ force: true });
   },
-  // Copy puts only the temporary password on the clipboard (Eli, 2026-11-27); Text it still sends the full login.
-  'copy-login': async () => toast((state.created && await copyText(String(state.created.password).replace(/\s+/g, ''))) ? 'Temporary password copied.' : "Couldn't copy"),
+  'copy-login': async () => toast((state.created && await copyText(tempPassword(state.created))) ?'Temporary password copied.' : "Couldn't copy"),
   'dismiss-created': () => {
     state.created = null;
     showAccounts(state.accounts);
