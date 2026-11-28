@@ -11,7 +11,7 @@ import {
 } from './routes.js';
 
 // Bump together with CACHE in sw.js on every release.
-const VERSION = '3.16.0';
+const VERSION = '3.16.1';
 
 const AI_APPS = {
   chatgpt: { label: 'ChatGPT', url: 'https://chatgpt.com/' },
@@ -2393,7 +2393,8 @@ const actions = {
     await accountAction('/admin/accounts/transfer', { id: t.id, confirm: true }, `${t.name} is the master admin now`);
     syncSchool({ force: true });
   },
-  'copy-login': async () => toast((state.created && await copyText(loginText(state.created))) ? 'Copied. Paste it in a text to them.' : "Couldn't copy"),
+  // Copy puts only the temporary password on the clipboard (Eli, 2026-11-27); Text it still sends the full login.
+  'copy-login': async () => toast((state.created && await copyText(String(state.created.password).replace(/\s+/g, ''))) ? 'Temporary password copied.' : "Couldn't copy"),
   'dismiss-created': () => {
     state.created = null;
     showAccounts(state.accounts);
