@@ -15,7 +15,7 @@ CREATE TABLE IF NOT EXISTS phones (
   day TEXT,
   day_count INTEGER NOT NULL DEFAULT 0,
   push TEXT, -- an admin's notification subscription (JSON), if they turned notifications on
-  account_id TEXT, -- whose phone: set at sign-in on it (status becomes 'moved'), from its card, or by name match
+  account_id TEXT, -- whose phone: set at sign-in on it (status becomes 'moved'), from its card, or by name match (a name match is a badge only, never a role)
   no_auto_link INTEGER NOT NULL DEFAULT 0 -- 1 after an admin unlinked it: don't match it by name again
 );
 
@@ -65,6 +65,18 @@ CREATE TABLE IF NOT EXISTS sessions (
   push TEXT
 );
 CREATE INDEX IF NOT EXISTS sessions_account ON sessions (account_id);
+
+-- A phone's admin / master admin role, given once to the first account that really signed in on it
+-- (never by a name-matched link). raised = 0 when the account already had that role or higher.
+CREATE TABLE IF NOT EXISTS role_grants (
+  phone_id TEXT PRIMARY KEY,
+  phone_name TEXT NOT NULL,
+  account_id TEXT NOT NULL,
+  role TEXT NOT NULL, -- admin | owner
+  raised INTEGER NOT NULL DEFAULT 1,
+  at INTEGER NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS role_grants_one_owner ON role_grants (role) WHERE role = 'owner';
 
 -- Every sign-in, PIN and password try, for the limits. Trimmed after 2 days by the daily cron.
 CREATE TABLE IF NOT EXISTS login_attempts (

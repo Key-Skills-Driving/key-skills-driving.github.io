@@ -193,7 +193,7 @@ export function accountMe(who) {
 // ---------- signing in ----------
 
 // `phone` is the old-style phone this request came from, if any: an approved one that isn't linked yet
-// is linked to the account (its daily count and pings carry over, its admin role too) and stops working
+// is linked to the account (its daily count and pings carry over, its role once: see linkPhone) and stops working
 // on its own, which is the app's cue to throw its old secret away.
 export async function signIn(env, ctx, request, input, phone, now) {
   const username = cleanUsername(input.username);
@@ -224,26 +224,49 @@ export async function signIn(env, ctx, request, input, phone, now) {
   return { session: `${sid}:${token}`, linked, ...accountMe(who) };
 }
 
+const RANK = { instructor: 0, admin: 1, owner: 2 };
+
+// Role carry-over (v3.18). `phone` here is only ever the phone whose own secret came with this sign-in
+// (index.js passes it from identify()), never one linked by name or from a card: a typed name proves
+// nothing. The first account signed in on an approved admin phone takes its role if that's higher, and
+// spends it: role_grants has one row per phone, and master admin can be taken from a phone once ever.
+// Roles only go up here; nobody else's role changes.
 async function linkPhone(env, phone, acct, sid, now) {
   const p = phone?.row;
   // A phone an admin linked ahead (status still 'approved') moves to whichever account signs in on it:
   // signing in there is the surest sign of whose phone it is.
   if (!p || p.status !== 'approved') return false;
-  let role = acct.role;
-  if (p.owner) role = 'owner';
-  else if (p.admin && role === 'instructor') role = 'admin';
+  let offered = p.owner ? 'owner' : p.admin ? 'admin' : 'instructor';
+  if (offered === 'owner') {
+    const taken = await env.DB.prepare("SELECT EXISTS (SELECT 1 FROM role_grants WHERE role = 'owner') OR EXISTS (SELECT 1 FROM accounts WHERE role = 'owner') AS yes").first();
+    if (taken.yes) offered = 'admin';
+  }
+  const raise = RANK[offered] > (RANK[acct.role] ?? 0);
   const today = new Date(now).toISOString().slice(0, 10);
   const carry = p.day === today ? p.day_count : 0;
   const mine = acct.day === today ? acct.day_count : 0;
   const steps = [];
-  if (role === 'owner' && acct.role !== 'owner') steps.push(env.DB.prepare("UPDATE accounts SET role = 'admin' WHERE role = 'owner' AND id != ?").bind(acct.id));
+  if (offered !== 'instructor') {
+    // OR IGNORE: a phone already spent, or master admin already taken, leaves no row for this account,
+    // and then the role step below changes nothing.
+    steps.push(
+      env.DB.prepare('INSERT OR IGNORE INTO role_grants (phone_id, phone_name, account_id, role, raised, at) VALUES (?, ?, ?, ?, ?, ?)')
+        .bind(phone.id, p.name, acct.id, offered, raise ? 1 : 0, now),
+    );
+    if (raise) {
+      steps.push(env.DB.prepare(`UPDATE accounts SET role = ? WHERE id = ? AND role != 'owner' AND (role = 'instructor' OR ? = 'owner')
+        AND EXISTS (SELECT 1 FROM role_grants WHERE phone_id = ? AND account_id = ? AND role = ? AND raised = 1)`)
+        .bind(offered, acct.id, offered, phone.id, acct.id, offered));
+    }
+  }
   steps.push(
-    env.DB.prepare('UPDATE accounts SET role = ?, day = ?, day_count = ? WHERE id = ?').bind(role, today, Math.max(carry, mine), acct.id),
+    env.DB.prepare('UPDATE accounts SET day = ?, day_count = ? WHERE id = ?').bind(today, Math.max(carry, mine), acct.id),
     env.DB.prepare("UPDATE phones SET status = 'moved', account_id = ?, admin = 0, owner = 0 WHERE id = ?").bind(acct.id, phone.id),
   );
   if (p.push) steps.push(env.DB.prepare('UPDATE sessions SET push = ? WHERE id = ?').bind(p.push, sid));
   await env.DB.batch(steps);
-  await log(env, now, acct.id, 'phone-linked', `phone:${phone.id}`, `${p.name}${role !== acct.role ? `, role ${role}` : ''}`);
+  const after = await env.DB.prepare('SELECT role FROM accounts WHERE id = ?').bind(acct.id).first();
+  await log(env, now, acct.id, 'phone-linked', `phone:${phone.id}`, `${p.name}${after.role !== acct.role ? `, role ${after.role}` : ''}`);
   return true;
 }
 
@@ -332,7 +355,8 @@ function mayManage(who, t) {
 // phones.account_id says whose phone it is. It's set when someone signs in on the phone (status 'moved'),
 // when an admin makes the account from the phone's card, or here: an approved phone with no account is
 // linked to the one active account with the same name ("Eli (PC)" counts as "Eli"). An admin's Unlink
-// stops the guessing for that phone.
+// stops the guessing for that phone. These links are badges only: they never give the account a role
+// (that takes a real sign-in on the phone, see linkPhone).
 const baseName = (s) => String(s || '').replace(/\s*\([^)]*\)\s*$/, '').trim().toLowerCase();
 
 export async function autoLinkPhones(env, now) {
@@ -373,10 +397,14 @@ export async function listAccounts(env, now) {
     .map((p) => ({ ...p, admin: !!p.admin, owner: !!p.owner, account: p.account || '' }));
   // The old-style phones each account is linked to, signed in there ('moved') or not yet ('approved').
   const linked = (await env.DB.prepare("SELECT id, name, status, account_id FROM phones WHERE account_id IS NOT NULL AND status IN ('approved', 'moved') ORDER BY name COLLATE NOCASE").all()).results;
+  // A role that came from signing in on a phone, shown while the account still has that role.
+  const grants = (await env.DB.prepare('SELECT account_id, role, phone_name FROM role_grants WHERE raised = 1 ORDER BY at').all()).results;
+  const roleFrom = (a) => grants.find((g) => g.account_id === a.id && g.role === a.role)?.phone_name || '';
   return {
     accounts: accounts.map((a) => ({
       ...a,
       must_change: !!a.must_change,
+      roleFrom: roleFrom(a),
       locked: locks.get(a.username) || 0,
       phones: sessions.filter((s) => s.account_id === a.id).map(({ account_id: _, ...s }) => ({ ...s, pin: !!s.pin, push: !!s.push })),
       linkedPhones: linked.filter((p) => p.account_id === a.id).map((p) => ({ id: p.id, name: p.name, signedIn: p.status === 'moved' })),

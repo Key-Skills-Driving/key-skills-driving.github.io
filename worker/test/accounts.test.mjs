@@ -367,6 +367,70 @@ test("an account made from a phone's card is linked to it; name matches link too
   assert.ok(after.account.last_sign_in);
 });
 
+test('role carry-over: only a real sign-in on the phone gives its role, once, and never lowers one', async () => {
+  const sql = (q) => sh(`npx wrangler d1 execute ksds-lessons --local --persist-to "${state}" --command "${q}"`);
+  const approve = async (auth, name, admin = false) => {
+    await api('/join', { body: { name }, auth });
+    const row = (await api('/admin/phones', { auth: earlie })).phones.find((p) => p.name === name && p.status === 'pending');
+    await api('/admin/approve', { body: { id: row.id }, auth: earlie });
+    if (admin) assert.equal((await api('/admin/role', { body: { id: row.id, admin: true }, auth: earlie })).http, 200);
+    return row.id;
+  };
+  const account = async (username) => (await api('/admin/accounts', { auth: earlie })).accounts.find((a) => a.username === username);
+
+  // A name match links the phone as a badge, but gives no role, and neither does signing in elsewhere.
+  const quinnPc = device();
+  await approve(quinnPc, 'Quinn (PC)', true);
+  const made = await api('/admin/accounts/create', { body: { name: 'Quinn', username: 'quinn' }, auth: eli });
+  let q = made.accounts.find((a) => a.username === 'quinn');
+  assert.deepEqual(q.linkedPhones.map((p) => [p.name, p.signedIn]), [['Quinn (PC)', false]], 'linked by name');
+  assert.equal(q.role, 'instructor', 'a name match gives no role');
+  const elsewhere = await firstSignIn('quinn', made.created.password, 'green cactus by the canal', '864213');
+  assert.equal((await api('/me', { auth: elsewhere.auth })).admin, false, 'signing in on another phone gives no role');
+  q = await account('quinn');
+  assert.equal(q.role, 'instructor');
+  assert.equal(q.roleFrom, '');
+
+  // A real sign-in on the admin phone itself gives admin, shown as coming from that phone.
+  const r = await api('/auth/sign-in', { body: { username: 'quinn', password: 'green cactus by the canal' }, auth: quinnPc });
+  assert.equal(r.http, 200, r.error);
+  assert.equal(r.linked, true);
+  assert.equal(r.account.role, 'admin');
+  q = await account('quinn');
+  assert.equal(q.role, 'admin');
+  assert.equal(q.roleFrom, 'Quinn (PC)');
+  assert.equal((await account('earlie')).roleFrom, 'Earlie', "Earlie's master admin came from her phone");
+
+  // Roles never go down: the master admin signing in on an admin phone, an admin on a plain phone.
+  const desk = device();
+  await approve(desk, 'Front desk', true);
+  const e = await api('/auth/sign-in', { body: { username: 'earlie', password: 'coffee at the ray road office' }, auth: desk });
+  assert.equal(e.account.role, 'owner');
+  const loaner = device();
+  await approve(loaner, 'Loaner');
+  const el = await api('/auth/sign-in', { body: { username: 'eli.w', password: 'blue truck on ray road' }, auth: loaner });
+  assert.equal(el.account.role, 'admin');
+
+  // Master admin comes from a phone once: another phone made master admin again gives no second one ...
+  const spare = device();
+  const spareId = await approve(spare, 'Spare');
+  sql(`UPDATE phones SET admin = 1, owner = 1 WHERE id = '${spareId}'`);
+  const robin = await api('/admin/accounts/create', { body: { name: 'Robin', username: 'robin' }, auth: eli });
+  const rb = await api('/auth/sign-in', { body: { username: 'robin', password: robin.created.password }, auth: spare });
+  assert.equal(rb.http, 200, rb.error);
+  assert.equal(rb.account.role, 'admin', 'not a second master admin');
+  // ... and the Admin phone itself is spent for anyone else who signs in on it.
+  const adminPhoneId = (await api('/admin/phones', { auth: earlie })).phones.find((p) => p.name === 'Earlie' && p.status === 'moved').id;
+  sql(`UPDATE phones SET status = 'approved', admin = 1, owner = 1 WHERE id = '${adminPhoneId}'`);
+  const kit = await api('/admin/accounts/create', { body: { name: 'Kit', username: 'kit' }, auth: eli });
+  const k = await api('/auth/sign-in', { body: { username: 'kit', password: kit.created.password }, auth: ownerPhone });
+  assert.equal(k.http, 200, k.error);
+  assert.equal(k.account.role, 'instructor', "the phone's role was already spent");
+  const list = await api('/admin/accounts', { auth: earlie });
+  assert.deepEqual(list.accounts.filter((a) => a.role === 'owner').map((a) => a.username), ['earlie']);
+  assert.equal(list.accounts.find((a) => a.username === 'kit').roleFrom, '');
+});
+
 test('pings: an account turns them on per phone; admins can send a test ping', async () => {
   const none = await api('/admin/accounts/ping', { body: { id: samId }, auth: eli });
   assert.equal(none.http, 409);

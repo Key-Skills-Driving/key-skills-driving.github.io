@@ -11,7 +11,7 @@ import {
 } from './routes.js';
 
 // Bump together with CACHE in sw.js on every release.
-const VERSION = '3.17.0';
+const VERSION = '3.18.0';
 
 const AI_APPS = {
   chatgpt: { label: 'ChatGPT', url: 'https://chatgpt.com/' },
@@ -1932,8 +1932,10 @@ function accountsBody() {
       </div>
     </section>` : '';
   const now = Date.now();
+  // "Admin, from phone Eli": the role came from really signing in on that phone (never from a name match).
+  const fromPhone = (a) => (a.roleFrom ? `, from phone ${esc(a.roleFrom)}` : '');
   const pills = (a) => [
-    a.role === 'owner' ? '<span class="pill pill-gold">Master admin</span>' : a.role === 'admin' ? '<span class="pill pill-gold">Admin</span>' : '',
+    a.role === 'owner' ? `<span class="pill pill-gold">Master admin${fromPhone(a)}</span>` : a.role === 'admin' ? `<span class="pill pill-gold">Admin${fromPhone(a)}</span>` : '',
     a.status === 'disabled' ? '<span class="pill pill-red">Turned off</span>' : '',
     a.locked > now ? '<span class="pill pill-red">Locked</span>' : '',
     a.id === meId ? '<span class="pill">You</span>' : '',
