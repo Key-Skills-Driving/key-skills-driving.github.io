@@ -277,7 +277,9 @@ export async function setPin(env, who, input, now) {
 }
 
 export async function unlock(env, ctx, request, who, input, now) {
-  if (who.needs !== 'pin') return accountMe(who);
+  // The phone can lock itself before the server would (it was closed 12 hours), so the PIN is checked
+  // whenever one is set, not only when the server asks for it.
+  if (who.needs === 'password' || who.needs === 'pin-set') return accountMe(who);
   const ip = clientIp(request);
   const username = who.account.username;
   await guard(env, username, ip, now);
