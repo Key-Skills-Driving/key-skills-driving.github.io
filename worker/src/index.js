@@ -253,7 +253,8 @@ async function write(env, system, user) {
 // The Routes tab sends the points it picked (start, practice spots, back to start) and this asks the free
 // OpenRouteService for the driving route with the school's key (the ORS_KEY secret), so no phone ever
 // holds it. Only coordinates go out: no names, no notes.
-const ORS_URL = 'https://api.openrouteservice.org/v2/directions/driving-car/geojson';
+// api.openrouteservice.org was shut down 2026-11-24 (410 Gone); HeiGIT moved it here, same key.
+const ORS_URL = 'https://api.heigit.org/openrouteservice/v2/directions/driving-car/geojson';
 const MAX_POINTS = 40;
 
 async function drivingRoute(env, input) {
@@ -309,7 +310,7 @@ async function drivingRoute(env, input) {
 // ---------- addresses ----------
 // A route can start at an address an instructor types (a student's street, a test site). Only the typed
 // text goes to the free OpenRouteService search, with the school's key; nothing is kept.
-const GEOCODE_URL = 'https://api.openrouteservice.org/geocode/search';
+const GEOCODE_URL = 'https://api.heigit.org/pelias/v1/search';
 
 async function findPlace(env, input) {
   if (!env.ORS_KEY) throw new Refusal(503, "Routes aren't set up on the school server yet. Let your admin know.");
