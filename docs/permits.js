@@ -282,7 +282,7 @@ export function renderPermitsAdmin() {
   app.innerHTML = `${header({ left: backLink('/settings', 'Settings'), title: 'Permits' })}
     <main class="view permits">
       ${missingCard(v.miss)}
-      ${scheduleCard(v.sched)}
+      ${scheduleCard(v.sched, v.miss.data)}
       <h2 class="card-title pm-heading">Find a permit</h2>
       <section class="card">
         <label class="field"><span class="label">Student's name</span>
@@ -330,6 +330,7 @@ function missingCard(m) {
           </div>`).join('')
         : `<p class="ok-line">Everyone on the schedule${m.q ? ' by that name' : ''} has both sides on file.</p>`;
     if (d.lastImport) list += `<p class="hint">Schedule last imported ${esc(new Date(d.lastImport.at).toLocaleString())}.</p>`;
+    if (d.sampleLessons) list = `<p class="pm-sample-note">Sample schedule loaded: lessons marked "(sample)" are made-up test students, not real lessons. Clear it under Lesson schedule when you're done.</p>${list}`;
   }
   return `<section class="card">
       <h2 class="card-title">Missing permit photos</h2>
@@ -342,8 +343,9 @@ function missingCard(m) {
     </section>`;
 }
 
-function scheduleCard(s) {
+function scheduleCard(s, d) {
   const { esc } = deps;
+  const hasSample = !!d?.sampleLessons;
   const options = s.formats.map((f) => `<option value="${esc(f.id)}"${f.id === s.format ? ' selected' : ''}>${esc(f.label)}</option>`).join('');
   return `<section class="card">
       <h2 class="card-title">Lesson schedule</h2>
@@ -355,6 +357,12 @@ function scheduleCard(s) {
       <div class="two">
         <button class="btn btn-primary" data-action="pm-import"${s.busy ? ' disabled' : ''}>${s.busy === 'import' ? 'Importing…' : 'Import'}</button>
         <button class="btn" data-action="pm-check"${s.busy ? ' disabled' : ''}>${s.busy === 'check' ? 'Checking…' : "Run today's check"}</button>
+      </div>
+      <h3 class="label pm-sample-title">Sample data (for trying it out)</h3>
+      <p class="hint">Loads a made-up week of lessons (fake students, starting today) so you can see the missing list and the check before the real TDS export arrives. Pat Rivera's sample lessons are assigned to you, so the check can ping your own phone; nobody else is pinged. It doesn't touch imported lessons.</p>
+      <div class="two">
+        <button class="btn" data-action="pm-sample-load"${s.busy ? ' disabled' : ''}>${s.busy === 'sample' ? 'Loading…' : hasSample ? 'Reload sample schedule' : 'Load sample schedule'}</button>
+        <button class="btn" data-action="pm-sample-clear"${s.busy || !hasSample ? ' disabled' : ''}>${s.busy === 'clear' ? 'Clearing…' : 'Clear sample schedule'}</button>
       </div>
       ${s.error ? `<p class="error-line">${esc(s.error)}</p>` : ''}
       ${s.result ? `<p class="ok-line">${esc(s.result)}</p>` : ''}
@@ -444,6 +452,31 @@ async function runCheck() {
   if (s.result) loadMissing();
 }
 
+// The made-up sample week (admins only): load it, or clear it again. Never touches imported lessons.
+async function sampleSchedule(clear) {
+  const v = adminView;
+  const s = v.sched;
+  s.error = '';
+  s.result = '';
+  s.busy = clear ? 'clear' : 'sample';
+  rerender(v);
+  try {
+    if (clear) {
+      const r = await call('/admin/schedule/sample/clear', { body: {} });
+      s.result = `Sample schedule cleared (${r.removed} sample lessons removed).`;
+    } else {
+      const r = await call('/admin/schedule/sample', { body: {} });
+      s.result = `Loaded the sample schedule: ${r.lessons} made-up lessons, ${dayLabel(r.from, false)} to ${dayLabel(r.to, false)}. `
+        + `${r.yours} of them (Pat Rivera's) are assigned to you for testing pings. Tap Clear sample schedule when you're done.`;
+    }
+  } catch (err) {
+    s.error = err.message;
+  }
+  s.busy = '';
+  rerender(v);
+  loadMissing();
+}
+
 async function saveCompleted(el) {
   const v = adminView;
   const id = el.dataset.id;
@@ -512,6 +545,8 @@ export const permitActions = {
   'pm-miss': () => loadMissing(),
   'pm-import': () => importSchedule(),
   'pm-check': () => runCheck(),
+  'pm-sample-load': () => sampleSchedule(false),
+  'pm-sample-clear': () => sampleSchedule(true),
   'pm-save-done': (el) => saveCompleted(el),
 };
 

@@ -382,6 +382,45 @@ test('admins record course completion; delete_on is completion + 3 years', async
   assert.equal(sql("SELECT COUNT(*) AS n FROM access_log WHERE action = 'permit-completed'")[0].n, 2);
 });
 
+test('the sample schedule: admins only, moved to start today, pings only the admin who loaded it, cleared without touching imports', async () => {
+  for (const [auth, want] of [[pat, 403], [ownerPhone, 401], [undefined, 401]]) {
+    assert.equal((await api('/admin/schedule/sample', { body: {}, auth })).http, want);
+    assert.equal((await api('/admin/schedule/sample/clear', { body: {}, auth })).http, want);
+  }
+  const at = Date.UTC(2026, 11, 20, 15, 0); // Sunday 20 Dec, 8 am Arizona
+  assert.equal((await api('/auth/pin', { body: { pin: '482913' }, auth: admin, at })).http, 200);
+  const imported = sql("SELECT COUNT(*) AS n FROM lessons WHERE source != 'sample'")[0].n;
+  const r = await api('/admin/schedule/sample', { body: {}, auth: admin, at });
+  assert.equal(r.http, 200, r.error);
+  assert.deepEqual([r.lessons, r.from, r.to, r.yours], [33, '2026-12-20', '2026-12-25', 10]);
+  // Loading twice keeps 33 (it replaces itself).
+  assert.equal((await api('/admin/schedule/sample', { body: {}, auth: admin, at })).lessons, 33);
+  assert.equal(sql("SELECT COUNT(*) AS n FROM lessons WHERE source = 'sample'")[0].n, 33);
+  assert.equal(sql("SELECT COUNT(*) AS n FROM lessons WHERE source != 'sample'")[0].n, imported, 'imported lessons untouched');
+  const adminId = sql("SELECT id FROM accounts WHERE username = 'office.a'")[0].id;
+  const owners = sql("SELECT DISTINCT account_id FROM lessons WHERE source = 'sample'").map((x) => x.account_id).sort();
+  assert.deepEqual(owners, [null, adminId].sort(), 'only the loading admin, never a real instructor');
+  const list = await api('/admin/permits/missing', { auth: admin, at });
+  assert.equal(list.http, 200, list.error);
+  assert.equal(list.sampleLessons, 33);
+  assert.equal(list.lessonsInRange, 9);
+  assert.ok(list.students.length > 0);
+  assert.ok(list.students.every((s) => s.lessons.every((l) => l.sample === true && l.instructor.endsWith('(sample)'))));
+  const check = await api('/admin/schedule/check', { body: {}, auth: admin, at });
+  assert.equal(check.http, 200, check.error);
+  assert.equal(check.day, '2026-12-20');
+  assert.ok(check.newAlerts > 0);
+  const told = sql("SELECT DISTINCT account_id FROM permit_alerts WHERE day = '2026-12-20' AND account_id IS NOT NULL").map((x) => x.account_id);
+  assert.deepEqual(told, [adminId]);
+  const cleared = await api('/admin/schedule/sample/clear', { body: {}, auth: admin, at });
+  assert.deepEqual(cleared, { removed: 33, http: 200 });
+  assert.equal(sql("SELECT COUNT(*) AS n FROM lessons WHERE source = 'sample'")[0].n, 0);
+  assert.equal(sql("SELECT COUNT(*) AS n FROM permit_alerts WHERE day = '2026-12-20'")[0].n, 0, 'its alerts go too');
+  assert.equal(sql("SELECT COUNT(*) AS n FROM lessons WHERE source != 'sample'")[0].n, imported);
+  assert.equal((await api('/admin/permits/missing', { auth: admin, at })).sampleLessons, 0);
+  assert.equal(sql("SELECT COUNT(*) AS n FROM access_log WHERE action = 'schedule-sample'")[0].n, 3);
+});
+
 test('the morning cron runs the check on its own (today, real clock)', async () => {
   // The cron uses the real date, so give it a lesson today with a student who has nothing on file.
   const today = azDay(Date.now());

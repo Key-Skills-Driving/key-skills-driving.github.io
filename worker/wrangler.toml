@@ -22,6 +22,13 @@ VAPID_SUBJECT = "https://key-skills-driving.github.io/"
 [triggers]
 crons = ["17 10 * * *"]
 
+# The sample schedule (worker/mock/tds-schedule-mock.csv, fake names) is bundled as text for
+# Settings > Permits > Load sample schedule (src/sample-schedule.js).
+[[rules]]
+type = "Text"
+globs = ["**/*.csv"]
+fallthrough = true
+
 [[d1_databases]]
 binding = "DB"
 database_name = "ksds-lessons"

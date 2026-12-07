@@ -200,7 +200,7 @@ export async function missingList(env, who, url, now) {
   const q = plainKey(String(url.searchParams.get('q') || '').slice(0, 80));
   const mq = matchKey(q);
   const wanted = (name) => !q || plainKey(name).includes(q) || (mq && matchKey(name).includes(mq));
-  const { results: lessons } = await env.DB.prepare(`SELECT l.id, l.day, l.start, l.instructor, l.account_id, l.student, l.student_ref,
+  const { results: lessons } = await env.DB.prepare(`SELECT l.id, l.day, l.start, l.instructor, l.account_id, l.student, l.student_ref, l.source,
       a.name AS account_name, pa.pinged, pa.checked_at
     FROM lessons l LEFT JOIN accounts a ON a.id = l.account_id LEFT JOIN permit_alerts pa ON pa.lesson_id = l.id
     WHERE l.day BETWEEN ? AND ? ORDER BY l.day, l.start`).bind(from, to).all();
@@ -212,13 +212,15 @@ export async function missingList(env, who, url, now) {
     if (!wanted(l.student)) continue;
     const k = matchKey(l.student);
     if (!byStudent.has(k)) byStudent.set(k, { student: l.student, ref: l.student_ref || '', missing, lessons: [] });
+    const sample = l.source === 'sample';
     byStudent.get(k).lessons.push({
-      day: l.day, start: l.start, instructor: l.account_name || l.instructor, matched: !!l.account_id,
-      checked: !!l.checked_at, pinged: l.pinged || 0,
+      day: l.day, start: l.start, instructor: sample ? l.instructor : l.account_name || l.instructor, matched: !!l.account_id,
+      checked: !!l.checked_at, pinged: l.pinged || 0, ...(sample ? { sample: true } : {}),
     });
   }
   const students = [...byStudent.values()];
-  const last = await env.DB.prepare('SELECT imported_at, source FROM lessons ORDER BY imported_at DESC LIMIT 1').first();
+  const last = await env.DB.prepare("SELECT imported_at, source FROM lessons WHERE source != 'sample' ORDER BY imported_at DESC LIMIT 1").first();
+  const sampleLessons = (await env.DB.prepare("SELECT COUNT(*) AS n FROM lessons WHERE source = 'sample'").first())?.n || 0;
   await log(env, now, who.account.id, 'permit-missing', range, `${students.length} students${q ? ', searched' : ''}`);
-  return { range, from, to, lessonsInRange: lessons.length, students, lastImport: last ? { at: last.imported_at, source: last.source } : null };
+  return { range, from, to, lessonsInRange: lessons.length, students, sampleLessons, lastImport: last ? { at: last.imported_at, source: last.source } : null };
 }

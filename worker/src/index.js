@@ -17,6 +17,7 @@ import { notifyAdmins } from './push.js';
 import * as acc from './accounts.js';
 import * as permits from './permits.js';
 import * as schedule from './schedule.js';
+import * as sample from './sample-schedule.js';
 
 const APP_ORIGIN = 'https://key-skills-driving.github.io';
 const DEV_ORIGIN = 'http://localhost:5173';
@@ -113,6 +114,9 @@ async function handle(request, env, ctx, now) {
     case 'GET /admin/schedule/formats': permits.requireAdminAccount(who); return schedule.formats();
     case 'POST /admin/schedule/import': return schedule.importSchedule(env, who, input, now);
     case 'POST /admin/schedule/check': return schedule.runCheckNow(env, who, now);
+    // The sample schedule (fake names) for trying the screens; removed with Clear sample schedule.
+    case 'POST /admin/schedule/sample': return sample.loadSample(env, who, now);
+    case 'POST /admin/schedule/sample/clear': return sample.clearSample(env, who, now);
     case 'GET /me': return who.kind === 'account' ? acc.accountMe(who) : me(phone, env);
     case 'POST /join': return join(phone, input, env, ctx);
     case 'POST /auth/password': requireAccount(who); return acc.changePassword(env, ctx, request, who, input, now);
