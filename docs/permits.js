@@ -16,7 +16,7 @@ const MAX_BYTES = 1.5 * 1024 * 1024;
 
 // In memory only, for the one permit being taken.
 let cap = null; // { step: 'name'|'front'|'back'|'done', name, studentId, stream, blob, previewUrl, busy, error }
-let adminView = null; // { q, students, busy, error, photos: { [id]: objectUrl } }
+let adminView = null; // { q, students, busy, error, photos: { [id]: objectUrl }, miss: {...}, sched: {...} }
 
 export function setupPermits(d) {
   deps = d;
@@ -211,9 +211,23 @@ async function send() {
 export function renderPermitsAdmin() {
   const { app, header, backLink, esc } = deps;
   if (!deps.isAdmin()) return deps.go('/settings', true);
-  adminView ||= { q: '', students: null, busy: false, error: '', photos: {} };
+  if (!adminView) {
+    adminView = {
+      q: '', students: null, busy: false, error: '', photos: {},
+      miss: { range: 'today', q: '', data: null, busy: false, error: '' },
+      sched: { formats: [], format: '', busy: '', result: '', error: '' },
+    };
+    loadMissing();
+    loadFormats();
+  }
   const v = adminView;
   const when = (ms) => new Date(ms).toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' });
+  const completed = (s) => `<div class="pm-completed">
+      <label class="field"><span class="label">Course completed</span>
+        <input id="pm-done-${esc(s.id)}" type="date" value="${esc(s.completed || '')}"></label>
+      <button class="btn" data-action="pm-save-done" data-id="${esc(s.id)}">Save date</button>
+      <p class="hint">${s.deleteOn ? `Permit photos are kept until ${esc(dayLabel(s.deleteOn))} (3 years after completion).` : 'Kept until 3 years after the course is completed (R17-5-315).'}</p>
+    </div>`;
   const photo = (p, side) => {
     if (!p) return `<p class="hint">No ${side} on file.</p>`;
     const url = v.photos[p.id];
@@ -226,10 +240,14 @@ export function renderPermitsAdmin() {
         <h2 class="card-title">${esc(s.name)}</h2>
         <p class="hint">Taken ${esc(when(s.createdAt))}${s.by ? ` by ${esc(s.by)}` : ''}</p>
         <div class="pm-sides">${photo(s.front, 'front')}${photo(s.back, 'back')}</div>
+        ${completed(s)}
       </section>`).join('')
     : '<p class="empty-note">No one by that name.</p>';
   app.innerHTML = `${header({ left: backLink('/settings', 'Settings'), title: 'Permits' })}
     <main class="view permits">
+      ${missingCard(v.miss)}
+      ${scheduleCard(v.sched)}
+      <h2 class="card-title pm-heading">Find a permit</h2>
       <section class="card">
         <label class="field"><span class="label">Student's name</span>
           <input id="pm-q" type="search" autocomplete="off" spellcheck="false" maxlength="80" value="${esc(v.q)}"></label>
@@ -239,6 +257,172 @@ export function renderPermitsAdmin() {
       </section>
       ${results}
     </main>`;
+}
+
+// 'YYYY-MM-DD' -> 'Mon, Dec 7, 2026' (read as a calendar day, not a moment, so no time zone shift).
+function dayLabel(d, year = true) {
+  const [y, m, day] = d.split('-').map(Number);
+  return new Date(y, m - 1, day).toLocaleDateString(undefined, { weekday: 'short', month: 'short', day: 'numeric', ...(year ? { year: 'numeric' } : {}) });
+}
+
+function niceTime(hhmm) {
+  const [h, m] = hhmm.split(':').map(Number);
+  return `${h % 12 || 12}:${String(m).padStart(2, '0')} ${h < 12 ? 'am' : 'pm'}`;
+}
+
+const SIDES = { both: 'front and back', front: 'front', back: 'back' };
+
+// Students on today's (or this week's) schedule without both permit sides on file. Live: a student drops
+// off as soon as both sides are in.
+function missingCard(m) {
+  const { esc } = deps;
+  const chip = (range, label) => `<button class="chip${m.range === range ? ' on' : ''}" data-action="pm-range" data-range="${range}"${m.busy ? ' disabled' : ''}>${label}</button>`;
+  let list = '';
+  const d = m.data;
+  if (d) {
+    const lessonLine = (l) => {
+      const told = !l.matched ? 'no account matched, not pinged' : !l.checked ? 'not checked yet' : l.pinged ? 'pinged' : 'no pings on their phone';
+      return `<li>${esc(dayLabel(l.day, false))} · ${esc(niceTime(l.start))} · ${esc(l.instructor)} <span class="hint">(${esc(told)})</span></li>`;
+    };
+    list = !d.lessonsInRange
+      ? `<p class="empty-note">No schedule imported for ${d.range === 'week' ? 'these days' : 'today'}.</p>`
+      : d.students.length
+        ? d.students.map((s) => `<div class="pm-miss">
+            <p><strong>${esc(s.student)}</strong>${s.ref ? ` <span class="hint">${esc(s.ref)}</span>` : ''}<br>
+              <span class="error-line">Missing ${esc(SIDES[s.missing])}</span></p>
+            <ul class="pm-lessons">${s.lessons.map(lessonLine).join('')}</ul>
+          </div>`).join('')
+        : `<p class="ok-line">Everyone on the schedule${m.q ? ' by that name' : ''} has both sides on file.</p>`;
+    if (d.lastImport) list += `<p class="hint">Schedule last imported ${esc(new Date(d.lastImport.at).toLocaleString())}.</p>`;
+  }
+  return `<section class="card">
+      <h2 class="card-title">Missing permit photos</h2>
+      <div class="chips">${chip('today', 'Today')}${chip('week', 'Next 7 days')}</div>
+      <label class="field"><span class="label">Filter by student's name</span>
+        <input id="pm-missq" type="search" autocomplete="off" spellcheck="false" maxlength="80" value="${esc(m.q)}"></label>
+      <button class="btn btn-block" data-action="pm-miss"${m.busy ? ' disabled' : ''}>${m.busy ? 'Loading…' : 'Show'}</button>
+      ${m.error ? `<p class="error-line">${esc(m.error)}</p>` : ''}
+      ${list}
+    </section>`;
+}
+
+function scheduleCard(s) {
+  const { esc } = deps;
+  const options = s.formats.map((f) => `<option value="${esc(f.id)}"${f.id === s.format ? ' selected' : ''}>${esc(f.label)}</option>`).join('');
+  return `<section class="card">
+      <h2 class="card-title">Lesson schedule</h2>
+      <p class="hint">Import the schedule export from TDS. Each morning at 3:17 am the school server checks that day's lessons and pings each instructor whose students still need permit photos (lesson times only, no names).</p>
+      <label class="field"><span class="label">Export format</span>
+        <select id="pm-format">${options}</select></label>
+      <label class="field"><span class="label">Export file</span>
+        <input id="pm-file" type="file" accept=".csv,.txt,.tsv,text/csv,text/plain"></label>
+      <div class="two">
+        <button class="btn btn-primary" data-action="pm-import"${s.busy ? ' disabled' : ''}>${s.busy === 'import' ? 'Importing…' : 'Import'}</button>
+        <button class="btn" data-action="pm-check"${s.busy ? ' disabled' : ''}>${s.busy === 'check' ? 'Checking…' : "Run today's check"}</button>
+      </div>
+      ${s.error ? `<p class="error-line">${esc(s.error)}</p>` : ''}
+      ${s.result ? `<p class="ok-line">${esc(s.result)}</p>` : ''}
+    </section>`;
+}
+
+const rerender = (v) => {
+  if (adminView === v && deps.isPermitsScreen()) renderPermitsAdmin();
+};
+
+async function loadMissing() {
+  const v = adminView;
+  const m = v.miss;
+  const box = document.querySelector('#pm-missq');
+  if (box) m.q = box.value.trim();
+  m.busy = true;
+  m.error = '';
+  rerender(v);
+  try {
+    m.data = await call(`/admin/permits/missing?range=${m.range}${m.q ? `&q=${encodeURIComponent(m.q)}` : ''}`);
+  } catch (err) {
+    m.error = err.message;
+  }
+  m.busy = false;
+  rerender(v);
+}
+
+async function loadFormats() {
+  const v = adminView;
+  try {
+    v.sched.formats = (await call('/admin/schedule/formats')).formats;
+    v.sched.format ||= v.sched.formats[0]?.id || '';
+  } catch (err) {
+    v.sched.error = err.message;
+  }
+  rerender(v);
+}
+
+async function importSchedule() {
+  const v = adminView;
+  const s = v.sched;
+  s.format = document.querySelector('#pm-format')?.value || s.format;
+  const file = document.querySelector('#pm-file')?.files?.[0];
+  s.error = '';
+  s.result = '';
+  if (!file) {
+    s.error = 'Choose the export file first.';
+    return rerender(v);
+  }
+  if (file.size > 1024 * 1024) {
+    s.error = 'That file is too big (1 MB at most). Export a week or two at a time.';
+    return rerender(v);
+  }
+  s.busy = 'import';
+  rerender(v);
+  try {
+    const r = await call('/admin/schedule/import', { body: { format: s.format, text: await file.text() }, seconds: 60 });
+    s.result = `Imported ${r.lessons} lessons, ${dayLabel(r.from, false)} to ${dayLabel(r.to, false)}.`
+      + (r.skipped.length ? ` Skipped ${r.skipped.length} line${r.skipped.length === 1 ? '' : 's'} (${r.skipped.slice(0, 5).map((x) => `line ${x.line}: ${x.why}`).join('; ')}).` : '')
+      + (r.unmatchedInstructors.length ? ` No account matches: ${r.unmatchedInstructors.join(', ')} (they won't get pings).` : '');
+  } catch (err) {
+    s.error = err.message;
+  }
+  s.busy = '';
+  rerender(v);
+  if (s.result) loadMissing();
+}
+
+async function runCheck() {
+  const v = adminView;
+  const s = v.sched;
+  s.error = '';
+  s.result = '';
+  s.busy = 'check';
+  rerender(v);
+  try {
+    const r = await call('/admin/schedule/check', { body: {} });
+    s.result = !r.lessons
+      ? 'No lessons on the schedule for today.'
+      : `${r.lessons} lessons today, ${r.missing} with photos missing. ${r.newAlerts} new: ${r.instructorsPinged} instructor${r.instructorsPinged === 1 ? '' : 's'} pinged`
+        + `${r.unmatched ? `, ${r.unmatched} with no matching account` : ''}. Lessons already checked today aren't pinged again.`;
+  } catch (err) {
+    s.error = err.message;
+  }
+  s.busy = '';
+  rerender(v);
+  if (s.result) loadMissing();
+}
+
+async function saveCompleted(el) {
+  const v = adminView;
+  const id = el.dataset.id;
+  const date = document.querySelector(`#pm-done-${CSS.escape(id)}`)?.value || '';
+  el.disabled = true;
+  try {
+    const r = await call('/admin/permits/completed', { body: { id, date } });
+    const s = v.students?.find((x) => x.id === id);
+    if (s) Object.assign(s, { completed: r.completed, deleteOn: r.deleteOn });
+    v.error = '';
+    deps.toast(r.completed ? 'Completion date saved' : 'Completion date cleared');
+  } catch (err) {
+    v.error = err.message;
+  }
+  rerender(v);
 }
 
 async function searchPermits() {
@@ -285,11 +469,20 @@ export const permitActions = {
   },
   'pm-search': () => searchPermits(),
   'pm-view': (el) => viewPhoto(el),
+  'pm-range': (el) => {
+    adminView.miss.range = el.dataset.range === 'week' ? 'week' : 'today';
+    loadMissing();
+  },
+  'pm-miss': () => loadMissing(),
+  'pm-import': () => importSchedule(),
+  'pm-check': () => runCheck(),
+  'pm-save-done': (el) => saveCompleted(el),
 };
 
 export function permitKeydown(e) {
   if (e.key !== 'Enter') return false;
   if (e.target.id === 'pm-q') searchPermits();
+  else if (e.target.id === 'pm-missq') loadMissing();
   else if (e.target.id === 'pm-name') openCamera();
   else return false;
   e.preventDefault();

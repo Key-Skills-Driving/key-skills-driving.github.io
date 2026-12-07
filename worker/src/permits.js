@@ -137,7 +137,7 @@ export async function search(env, who, url, now) {
   const q = nameKey(String(url.searchParams.get('q') || '').slice(0, 80));
   if (q.length < 2) throw new Refusal(400, 'Type at least 2 letters of the name.');
   const like = `%${q.replace(/[\\%_]/g, (c) => `\\${c}`)}%`;
-  const { results } = await env.DB.prepare(`SELECT s.id, s.name, s.created_at, s.course_completed, a.name AS by_name
+  const { results } = await env.DB.prepare(`SELECT s.id, s.name, s.created_at, s.course_completed, s.delete_on, a.name AS by_name
       FROM students s LEFT JOIN accounts a ON a.id = s.created_by
       WHERE s.name_key LIKE ? ESCAPE '\\' ORDER BY s.created_at DESC LIMIT 50`).bind(like).all();
   const students = [];
@@ -145,10 +145,42 @@ export async function search(env, who, url, now) {
     const { results: photos } = await env.DB.prepare('SELECT id, side, uploaded_at FROM permits WHERE student_id = ? ORDER BY uploaded_at DESC')
       .bind(s.id).all();
     const newest = (side) => photos.find((p) => p.side === side) || null;
-    students.push({ id: s.id, name: s.name, createdAt: s.created_at, completed: s.course_completed, by: s.by_name || '', front: newest('front'), back: newest('back') });
+    students.push({ id: s.id, name: s.name, createdAt: s.created_at, completed: s.course_completed || '', deleteOn: s.delete_on || '', by: s.by_name || '', front: newest('front'), back: newest('back') });
   }
   await log(env, now, who.account.id, 'permit-search', '', `${results.length} found`);
   return { students };
+}
+
+// R17-5-315: permit records are kept 3 years from course completion. 'YYYY-MM-DD' + 3 years; Feb 29
+// becomes Mar 1, so the date never lands early.
+export function deleteOnFor(completed) {
+  const [y, m, d] = completed.split('-').map(Number);
+  return new Date(Date.UTC(y + 3, m - 1, d)).toISOString().slice(0, 10);
+}
+
+const DATE = /^\d{4}-\d{2}-\d{2}$/;
+const realDate = (s) => {
+  const t = DATE.test(s) ? new Date(`${s}T00:00:00Z`) : null;
+  return !!t && !Number.isNaN(t.getTime()) && t.toISOString().slice(0, 10) === s;
+};
+
+// Admins: record (or clear, with '') the day a student completed the course; delete_on follows from it.
+// Nothing is deleted here: the monthly deletion job (not built yet) goes by delete_on.
+export async function setCompleted(env, who, input, now) {
+  requireAdminAccount(who);
+  const id = String(input.id || '');
+  const date = typeof input.date === 'string' ? input.date.trim() : '';
+  if (!ID.test(id)) throw new Refusal(404, 'That permit record is no longer on file.');
+  if (date && !realDate(date)) throw new Refusal(400, 'Pick the completion date.');
+  const today = new Date(now - 7 * 3600e3).toISOString().slice(0, 10); // Arizona
+  if (date && date > today) throw new Refusal(400, "The completion date can't be in the future.");
+  const row = await env.DB.prepare('SELECT course_start FROM students WHERE id = ?').bind(id).first();
+  if (!row) throw new Refusal(404, 'That permit record is no longer on file.');
+  if (date && row.course_start && date < row.course_start) throw new Refusal(400, 'The completion date is before the course started.');
+  const deleteOn = date ? deleteOnFor(date) : null;
+  await env.DB.prepare('UPDATE students SET course_completed = ?, delete_on = ? WHERE id = ?').bind(date || null, deleteOn, id).run();
+  await log(env, now, who.account.id, 'permit-completed', id, date || 'cleared');
+  return { id, completed: date, deleteOn: deleteOn || '' };
 }
 
 // Admins: one photo's bytes, never cached anywhere. Every view is logged.

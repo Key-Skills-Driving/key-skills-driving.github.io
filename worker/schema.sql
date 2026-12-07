@@ -131,3 +131,27 @@ CREATE TABLE IF NOT EXISTS permits (
 );
 CREATE INDEX IF NOT EXISTS permits_student ON permits (student_id);
 CREATE INDEX IF NOT EXISTS permits_uploader ON permits (uploaded_by, uploaded_at);
+
+-- Lesson schedule and morning permit checks (migration 0007): admin-only, lessons kept 14 days.
+CREATE TABLE IF NOT EXISTS lessons (
+  id TEXT PRIMARY KEY,
+  day TEXT NOT NULL,
+  start TEXT NOT NULL,
+  instructor TEXT NOT NULL,
+  account_id TEXT,
+  student TEXT NOT NULL,
+  student_ref TEXT,
+  source TEXT NOT NULL,
+  imported_at INTEGER NOT NULL,
+  imported_by TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS lessons_day ON lessons (day, start);
+CREATE TABLE IF NOT EXISTS permit_alerts (
+  lesson_id TEXT PRIMARY KEY,
+  day TEXT NOT NULL,
+  account_id TEXT,
+  missing TEXT NOT NULL,
+  pinged INTEGER NOT NULL DEFAULT 0,
+  checked_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS permit_alerts_day ON permit_alerts (day);

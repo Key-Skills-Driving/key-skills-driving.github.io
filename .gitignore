@@ -5,3 +5,4 @@ guide/
 .dev.vars
 tools/route-spots/.cache/
 __pycache__/
+worker/mock/*.week.csv

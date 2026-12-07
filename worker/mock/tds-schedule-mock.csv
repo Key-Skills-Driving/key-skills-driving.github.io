@@ -1,0 +1,35 @@
+Date,Start Time,End Time,Instructor,Student,Student ID,Lesson,Vehicle
+12/07/2026,7:30 AM,10:00 AM,"Rivera, Pat","Wilson, Emma",S10431,Lesson 1 of 4,Car 2
+12/07/2026,10:15 AM,12:45 PM,"Rivera, Pat","Nguyen, Ava",S10418,Lesson 3 of 4,Car 2
+12/07/2026,1:00 PM,3:30 PM,"Rivera, Pat","Patel, Ethan",S10425,Lesson 2 of 4,Car 2
+12/07/2026,7:30 AM,10:00 AM,"Ortiz, Sam","Lee, Mason",S10433,Lesson 1 of 4,Car 4
+12/07/2026,10:15 AM,12:45 PM,"Ortiz, Sam","Carter, Liam",S10402,Lesson 4 of 4,Car 4
+12/07/2026,1:00 PM,3:30 PM,"Brooks, Dana","Martinez, Lucas",S10427,Lesson 2 of 4,Car 1
+12/07/2026,3:45 PM,6:15 PM,"Brooks, Dana","Ramirez, Sofia",S10409,Lesson 3 of 4,Car 1
+12/07/2026,10:15 AM,12:45 PM,"Yazzie, Chris","Garcia, Isabella",S10435,Lesson 1 of 4,Car 3
+12/07/2026,1:00 PM,3:30 PM,"Hale, Robin","Chen, Olivia",S10424,Lesson 2 of 4,Car 5
+12/08/2026,7:30 AM,10:00 AM,"Rivera, Pat","Begay, Noah",S10411,Lesson 3 of 4,Car 2
+12/08/2026,10:15 AM,12:45 PM,"Rivera, Pat","Brown, Elijah",S10436,Lesson 1 of 4,Car 2
+12/08/2026,7:30 AM,10:00 AM,"Ortiz, Sam","Thompson, Mia",S10414,Lesson 4 of 4,Car 4
+12/08/2026,1:00 PM,3:30 PM,"Ortiz, Sam","Davis, Harper",S10437,Lesson 1 of 4,Car 4
+12/08/2026,10:15 AM,12:45 PM,"Brooks, Dana","Kim, Logan",S10438,Lesson 1 of 4,Car 1
+12/08/2026,1:00 PM,3:30 PM,"Yazzie, Chris","Patel, Ethan",S10425,Lesson 3 of 4,Car 3
+12/09/2026,7:30 AM,10:00 AM,"Rivera, Pat","Wilson, Emma",S10431,Lesson 2 of 4,Car 2
+12/09/2026,1:00 PM,3:30 PM,"Rivera, Pat","Martinez, Lucas",S10427,Lesson 3 of 4,Car 2
+12/09/2026,10:15 AM,12:45 PM,"Ortiz, Sam","Lee, Mason",S10433,Lesson 2 of 4,Car 4
+12/09/2026,7:30 AM,10:00 AM,"Brooks, Dana","Chen, Olivia",S10424,Lesson 3 of 4,Car 1
+12/09/2026,3:45 PM,6:15 PM,"Yazzie, Chris","Nguyen, Ava",S10418,Lesson 4 of 4,Car 3
+12/10/2026,10:15 AM,12:45 PM,"Rivera, Pat","Garcia, Isabella",S10435,Lesson 2 of 4,Car 2
+12/10/2026,7:30 AM,10:00 AM,"Ortiz, Sam","Brown, Elijah",S10436,Lesson 2 of 4,Car 4
+12/10/2026,1:00 PM,3:30 PM,"Brooks, Dana","Davis, Harper",S10437,Lesson 2 of 4,Car 1
+12/10/2026,10:15 AM,12:45 PM,"Yazzie, Chris","Kim, Logan",S10438,Lesson 2 of 4,Car 3
+12/10/2026,3:45 PM,6:15 PM,"Hale, Robin","Ramirez, Sofia",S10409,Lesson 4 of 4,Car 5
+12/11/2026,7:30 AM,10:00 AM,"Rivera, Pat","Patel, Ethan",S10425,Lesson 4 of 4,Car 2
+12/11/2026,10:15 AM,12:45 PM,"Ortiz, Sam","Wilson, Emma",S10431,Lesson 3 of 4,Car 4
+12/11/2026,1:00 PM,3:30 PM,"Brooks, Dana","Lee, Mason",S10433,Lesson 3 of 4,Car 1
+12/11/2026,7:30 AM,10:00 AM,"Yazzie, Chris","Martinez, Lucas",S10427,Lesson 4 of 4,Car 3
+,,,"Rivera, Pat","Kim, Logan",S10438,Lesson 3 of 4 (rescheduled - date to be set),Car 2
+12/12/2026,7:30 AM,10:00 AM,"Rivera, Pat","Chen, Olivia",S10424,Lesson 4 of 4,Car 2
+12/12/2026,10:15 AM,12:45 PM,"Ortiz, Sam","Garcia, Isabella",S10435,Lesson 3 of 4,Car 4
+12/12/2026,10:15 AM,12:45 PM,"Brooks, Dana","Brown, Elijah",S10436,Lesson 3 of 4,Car 1
+12/12/2026,1:00 PM,3:30 PM,"Yazzie, Chris","Davis, Harper",S10437,Lesson 3 of 4,Car 3

@@ -16,6 +16,7 @@ import { Refusal, text, sha256 } from './util.js';
 import { notifyAdmins } from './push.js';
 import * as acc from './accounts.js';
 import * as permits from './permits.js';
+import * as schedule from './schedule.js';
 
 const APP_ORIGIN = 'https://key-skills-driving.github.io';
 const DEV_ORIGIN = 'http://localhost:5173';
@@ -30,9 +31,14 @@ const MAX_WAITING = 50;
 const WHILE_LOCKED = new Set(['GET /me', 'POST /auth/password', 'POST /auth/pin-set', 'POST /auth/pin', 'POST /auth/sign-out']);
 
 export default {
-  // Daily: old sign-in tries and ended sessions go.
+  // Daily at 10:17 UTC (03:17 Arizona, before the first lessons): old sign-in tries, ended sessions and
+  // old schedule rows go, then today's lessons are checked for missing permit photos (schedule.js).
   async scheduled(event, env) {
-    await acc.cleanUp(env, Date.now());
+    const now = Date.now();
+    await acc.cleanUp(env, now);
+    await env.DB.batch(schedule.cleanUpStatements(env, now));
+    const summary = await schedule.dailyCheck(env, now);
+    await acc.log(env, now, 'server', 'permit-check', summary.day, `${summary.missing} missing, ${summary.newAlerts} new, ${summary.phonesReached} phones`);
   },
 
   async fetch(request, env, ctx) {
@@ -96,11 +102,17 @@ async function handle(request, env, ctx, now) {
 
   // Permit photos: signed-in accounts only. Instructors start a record and upload; only admins search and view.
   if (route === 'GET /admin/permits') return permits.search(env, who, new URL(request.url), now);
+  if (route === 'GET /admin/permits/missing') return schedule.missingList(env, who, new URL(request.url), now);
   if (request.method === 'GET' && pathname.startsWith('/admin/permits/photo/')) return permits.view(env, who, pathname.slice('/admin/permits/photo/'.length), now);
 
   switch (route) {
     case 'POST /permits/student': return permits.startStudent(env, who, input, now);
     case 'POST /permits/upload': return permits.upload(env, who, request, now);
+    case 'POST /admin/permits/completed': return permits.setCompleted(env, who, input, now);
+    // The lesson schedule (admin accounts only: it has students' names) and the morning check run by hand.
+    case 'GET /admin/schedule/formats': permits.requireAdminAccount(who); return schedule.formats();
+    case 'POST /admin/schedule/import': return schedule.importSchedule(env, who, input, now);
+    case 'POST /admin/schedule/check': return schedule.runCheckNow(env, who, now);
     case 'GET /me': return who.kind === 'account' ? acc.accountMe(who) : me(phone, env);
     case 'POST /join': return join(phone, input, env, ctx);
     case 'POST /auth/password': requireAccount(who); return acc.changePassword(env, ctx, request, who, input, now);
