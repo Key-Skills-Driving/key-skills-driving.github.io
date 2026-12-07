@@ -47,28 +47,51 @@ async function underDailyCap(env, who, now) {
   if (n >= DAILY_UPLOADS) throw new Refusal(429, "You've sent today's limit of permit photos. Try again tomorrow, or ask your admin.");
 }
 
-// A real JPEG: starts FF D8 FF, ends FF D9, and carries no Exif block (where location and camera details
-// live). The app's canvas photos never have one, so a photo that does came from somewhere else.
-export function jpegProblem(bytes) {
+// Header blocks that can carry camera, location or editing details: APP1 (Exif / XMP), APP13 (IPTC) and
+// comments. They're cut out, never refused: iPhone Safari's canvas JPEGs carry a small Exif block of their
+// own, so refusing them turned away real in-app photos (v3.20.1 fix). APP0 (JFIF), APP2 (colour profile)
+// and APP14 (Adobe colour transform) stay, since the picture needs them to show right.
+const META_MARKERS = new Set([0xe1, 0xed, 0xfe]);
+
+// A real JPEG: starts FF D8 FF, ends FF D9, header blocks well formed up to the image data.
+// Returns { problem: '' | 'not-jpeg', bytes } with any metadata blocks removed from bytes.
+export function cleanJpeg(bytes) {
   const b = new Uint8Array(bytes);
-  if (b.length < 4 || b[0] !== 0xff || b[1] !== 0xd8 || b[2] !== 0xff) return 'not-jpeg';
+  const bad = { problem: 'not-jpeg', bytes: b };
+  if (b.length < 4 || b[0] !== 0xff || b[1] !== 0xd8 || b[2] !== 0xff) return bad;
   // Trailing zero bytes are allowed after the end marker, nothing else.
   let end = b.length;
   while (end > 2 && b[end - 1] === 0) end -= 1;
-  if (b[end - 2] !== 0xff || b[end - 1] !== 0xd9) return 'not-jpeg';
-  // Walk the header blocks up to the start of the image data.
+  if (b[end - 2] !== 0xff || b[end - 1] !== 0xd9) return bad;
+  // Walk the header blocks up to the start of the image data, noting the metadata ones.
+  const cut = [];
   let i = 2;
   while (i + 4 <= b.length) {
-    if (b[i] !== 0xff) return 'not-jpeg';
+    if (b[i] !== 0xff) return bad;
     const marker = b[i + 1];
-    if (marker === 0xda) return ''; // start of scan: header done
+    if (marker === 0xda) {
+      // Start of scan: header done.
+      if (!cut.length) return { problem: '', bytes: b };
+      const out = new Uint8Array(b.length - cut.reduce((n, [s, e]) => n + e - s, 0));
+      let from = 0;
+      let at = 0;
+      for (const [s, e] of cut) {
+        out.set(b.subarray(from, s), at);
+        at += s - from;
+        from = e;
+      }
+      out.set(b.subarray(from), at);
+      return { problem: '', bytes: out };
+    }
     const len = (b[i + 2] << 8) | b[i + 3];
-    if (len < 2) return 'not-jpeg';
-    if (marker === 0xe1) return 'has-exif'; // APP1: Exif or XMP
+    if (len < 2 || i + 2 + len > b.length) return bad;
+    if (META_MARKERS.has(marker)) cut.push([i, i + 2 + len]);
     i += 2 + len;
   }
-  return 'not-jpeg';
+  return bad;
 }
+
+export const jpegProblem = (bytes) => cleanJpeg(bytes).problem;
 
 // The body is the photo itself (Content-Type image/jpeg); the student and side come in the address.
 export async function upload(env, who, request, now) {
@@ -81,10 +104,9 @@ export async function upload(env, who, request, now) {
   if ((request.headers.get('Content-Type') || '').split(';')[0].trim() !== 'image/jpeg') throw new Refusal(415, 'Only JPEG photos can be sent.', 'not-jpeg');
   const declared = Number(request.headers.get('Content-Length'));
   if (declared > MAX_BYTES) throw new Refusal(413, 'That photo is too big (1.5 MB at most).', 'too-big');
-  const bytes = await readCapped(request, MAX_BYTES);
-  if (!bytes) throw new Refusal(413, 'That photo is too big (1.5 MB at most).', 'too-big');
-  const problem = jpegProblem(bytes);
-  if (problem === 'has-exif') throw new Refusal(415, 'That photo carries camera or location details. Take it with the app camera.', 'has-exif');
+  const raw = await readCapped(request, MAX_BYTES);
+  if (!raw) throw new Refusal(413, 'That photo is too big (1.5 MB at most).', 'too-big');
+  const { problem, bytes } = cleanJpeg(raw);
   if (problem) throw new Refusal(415, 'That isn\'t a JPEG photo.', 'not-jpeg');
   const student = await env.DB.prepare('SELECT created_by, created_at FROM students WHERE id = ?').bind(studentId).first();
   // Only the instructor who started the record, within a day: an id alone can't add photos to anyone.

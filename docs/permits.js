@@ -122,7 +122,9 @@ export function renderPermit() {
         <button class="btn btn-primary btn-block" data-action="pm-done">Done</button>
       </section>`;
   }
-  app.innerHTML = `${header({ left: backLink('/', 'Lesson'), title })}<main class="view permit">${body}</main>`;
+  // The camera and preview steps fill exactly one screen (styles.css .pm-cam), so the button is never below the fold.
+  const fit = cap.step === 'front' || cap.step === 'back' ? ' pm-cam' : '';
+  app.innerHTML = `${header({ left: backLink('/', 'Lesson'), title })}<main class="view permit${fit}">${body}</main>`;
   const video = app.querySelector('#pm-video');
   if (video && cap.stream) video.srcObject = cap.stream;
 }
@@ -172,10 +174,32 @@ async function snap() {
     cap.error = "Couldn't take the photo. Try again.";
     return renderPermit();
   }
-  cap.blob = blob;
+  cap.blob = await stripMeta(blob);
   cap.previewUrl = URL.createObjectURL(blob);
   cap.error = '';
   renderPermit();
+}
+
+// iPhone Safari's canvas JPEGs carry a small Exif block of their own (no location, but the server used to
+// refuse any). Cut out APP1 (Exif/XMP), APP13 (IPTC) and comments before anything is sent; the server does
+// the same. A JPEG this can't read is sent as it is and the server judges it.
+async function stripMeta(blob) {
+  const b = new Uint8Array(await blob.arrayBuffer());
+  if (b[0] !== 0xff || b[1] !== 0xd8) return blob;
+  const keep = [b.subarray(0, 2)];
+  let i = 2;
+  while (i + 4 <= b.length && b[i] === 0xff) {
+    const marker = b[i + 1];
+    if (marker === 0xda) {
+      keep.push(b.subarray(i));
+      return new Blob(keep, { type: 'image/jpeg' });
+    }
+    const len = (b[i + 2] << 8) | b[i + 3];
+    if (len < 2 || i + 2 + len > b.length) return blob;
+    if (marker !== 0xe1 && marker !== 0xed && marker !== 0xfe) keep.push(b.subarray(i, i + 2 + len));
+    i += 2 + len;
+  }
+  return blob;
 }
 
 async function send() {
