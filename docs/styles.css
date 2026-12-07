@@ -1087,7 +1087,7 @@ html.dv-open, html.dv-open body { overflow: hidden; }
 /* Camera and preview steps: exactly one screen under the 52 px header (v3.20.1, the Take photo button was
    below the fold on his iPhone). The picture takes what's left and shrinks; step line, hint, error and
    buttons keep their size and stay in view. 100vh first for browsers without dvh.
-   v3.20.2 look: ID-card corner guides over the camera, a round shutter, a step line, navy with yellow
+   v3.20.2 look (corner guides removed in v3.24.1): a round shutter, a step line, navy with yellow
    only as a thin accent (shutter ring, current step). */
 .view.pm-cam {
   display: flex;
@@ -1108,24 +1108,7 @@ html.dv-open, html.dv-open body { overflow: hidden; }
 .pm-frame .pm-video, .pm-frame .pm-preview { position: absolute; inset: 0; display: block; width: 100%; height: 100%; }
 .pm-frame .pm-video { object-fit: cover; } /* fills the frame; the photo takes the whole camera view, a little more than shown */
 .pm-frame .pm-preview { object-fit: contain; }
-/* Permit card outline, ID-1 size (85.6 x 54 mm), as big as fits; the rest of the view is dimmed. */
-.pm-guide {
-  position: absolute;
-  top: 50%;
-  left: 50%;
-  width: 86%;
-  width: min(86cqw, 80cqh * 1.586);
-  aspect-ratio: 1.586;
-  border-radius: 14px;
-  box-shadow: 0 0 0 100vmax rgba(5, 9, 20, 0.42);
-  transform: translate(-50%, -50%);
-  pointer-events: none;
-}
-.pm-guide i { position: absolute; width: 28px; height: 28px; border: 0 solid #fff; }
-.pm-guide i:nth-child(1) { top: 0; left: 0; border-top-width: 3px; border-left-width: 3px; border-top-left-radius: 14px; }
-.pm-guide i:nth-child(2) { top: 0; right: 0; border-top-width: 3px; border-right-width: 3px; border-top-right-radius: 14px; }
-.pm-guide i:nth-child(3) { bottom: 0; left: 0; border-bottom-width: 3px; border-left-width: 3px; border-bottom-left-radius: 14px; }
-.pm-guide i:nth-child(4) { right: 0; bottom: 0; border-right-width: 3px; border-bottom-width: 3px; border-bottom-right-radius: 14px; }
+/* No framing guide over the camera since v3.24.1 (his ask): the live picture fills the frame, framed freely. */
 .pm-saved {
   position: absolute;
   top: 14px;
@@ -1211,6 +1194,17 @@ html.dv-open, html.dv-open body { overflow: hidden; }
 .pm-shutter:focus-visible { outline: 2px solid var(--ink); outline-offset: 3px; }
 .pm-actions { padding-top: 12px; }
 .pm-actions .btn { min-height: 54px; }
+/* Phone on its side (v3.24.1): the shutter (or Retake / Send) moves beside the picture, so it all fits one screen. */
+@media (orientation: landscape) and (max-height: 540px) {
+  .view.pm-cam { max-width: none; }
+  .pm-shot { display: grid; grid-template-columns: minmax(0, 1fr) auto; grid-template-rows: auto minmax(0, 1fr) auto auto; column-gap: 14px; }
+  .pm-shot > * { grid-column: 1; }
+  .pm-shot > .pm-frame { min-height: 0; }
+  .pm-steps { margin-bottom: 6px; }
+  .pm-shot .hint { margin-top: 6px; }
+  .pm-shot > .pm-controls, .pm-shot > .pm-actions { grid-column: 2; grid-row: 1 / -1; align-self: center; padding-top: 0; }
+  .pm-shot > .pm-actions { display: grid; grid-template-columns: none; gap: 10px; width: 150px; }
+}
 .pm-sent { text-align: center; }
 .pm-sent-mark { display: grid; place-items: center; width: 56px; height: 56px; margin: 4px auto 10px; border-radius: 50%; background: rgba(98, 214, 156, 0.14); }
 .pm-sent-mark svg { width: 30px; height: 30px; }

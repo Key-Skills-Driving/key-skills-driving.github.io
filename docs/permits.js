@@ -255,13 +255,12 @@ function cameraStep() {
   const saved = cap.saved ? `<div class="pm-saved" role="status">${CHECK}<span>${esc(cap.saved)}</span></div>` : '';
   cap.saved = '';
   const hint = !cap.stream ? 'Opening the camera…'
-    : side === 'front' ? 'Now the front: line it up inside the corners, flat and in good light.'
+    : side === 'front' ? 'Now the front: fill the picture with it, flat and in good light.'
       : cap.manual ? 'Take a photo of the back, then type the name.'
-        : 'Back of the permit inside the corners, barcode sharp, no glare.';
+        : 'Back of the permit in view, barcode sharp, no glare.';
   return `<section class="pm-shot">
       ${stepLine(side)}
-      <div class="pm-frame"><video id="pm-video" class="pm-video" autoplay playsinline muted></video>
-        <div class="pm-guide" aria-hidden="true"><i></i><i></i><i></i><i></i></div>${over}${saved}</div>
+      <div class="pm-frame"><video id="pm-video" class="pm-video" autoplay playsinline muted></video>${over}${saved}</div>
       <p class="hint">${hint}</p>
       ${cap.error ? `<p class="error-line">${esc(cap.error)}</p>` : ''}
       <div class="pm-controls"><button class="pm-shutter" data-action="pm-snap" aria-label="Take ${side} photo"${cap.busy || !cap.stream ? ' disabled' : ''}><span></span></button></div>
