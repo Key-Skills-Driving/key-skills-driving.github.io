@@ -1037,12 +1037,11 @@ html.dv-open, html.dv-open body { overflow: hidden; }
 
 /* Permit photos: the in-app camera (instructors) and the Permits screen (admins). */
 .error-line { color: var(--danger); font-weight: 600; }
-.pm-frame { overflow: hidden; border-radius: 12px; background: #000; margin-bottom: 10px; }
-.pm-video, .pm-preview { display: block; width: 100%; max-height: 60vh; object-fit: contain; background: #000; }
-.pm-preview { border-radius: 12px; margin-bottom: 10px; }
 /* Camera and preview steps: exactly one screen under the 52 px header (v3.20.1, the Take photo button was
-   below the fold on his iPhone). The picture takes what's left and shrinks; hint, error and buttons keep
-   their size and stay in view. 100vh first for browsers without dvh. */
+   below the fold on his iPhone). The picture takes what's left and shrinks; step line, hint, error and
+   buttons keep their size and stay in view. 100vh first for browsers without dvh.
+   v3.20.2 look: ID-card corner guides over the camera, a round shutter, a step line, navy with yellow
+   only as a thin accent (shutter ring, current step). */
 .view.pm-cam {
   display: flex;
   flex-direction: column;
@@ -1050,14 +1049,80 @@ html.dv-open, html.dv-open body { overflow: hidden; }
   height: calc(100dvh - 52px - var(--safe-top));
   padding: 10px max(12px, env(safe-area-inset-right, 0px)) calc(10px + var(--safe-bottom)) max(12px, env(safe-area-inset-left, 0px));
 }
-.pm-cam .pm-shot { display: flex; flex: 1 1 auto; flex-direction: column; min-height: 0; padding: 12px; }
-.pm-cam .pm-shot > * { flex: none; }
-.pm-cam .pm-shot > .pm-frame, .pm-cam .pm-shot > .pm-preview { flex: 1 1 auto; min-height: 80px; }
-.pm-cam .pm-frame { position: relative; margin-bottom: 8px; }
-.pm-cam .pm-video { position: absolute; inset: 0; width: 100%; height: 100%; max-height: none; }
-.pm-cam .pm-preview { width: 100%; height: 0; max-height: none; margin-bottom: 8px; }
-.pm-cam .hint { margin-top: 0; }
-.pm-cam .error-line { margin: 6px 2px 0; }
-.pm-cam .pm-shot > .btn, .pm-cam .pm-shot > .two { margin-top: 10px; }
+.pm-shot { display: flex; flex: 1 1 auto; flex-direction: column; min-height: 0; }
+.pm-shot > * { flex: none; }
+.pm-steps { display: flex; align-items: center; justify-content: space-between; margin: 0 4px 10px; color: var(--ink-3); font-size: 13px; font-weight: 700; letter-spacing: 0.08em; text-transform: uppercase; }
+.pm-steps b { color: var(--ink); font-weight: 800; }
+.pm-bars { display: flex; gap: 5px; }
+.pm-bars i { width: 24px; height: 3px; border-radius: 2px; background: var(--line); }
+.pm-bars i.done { background: var(--ink-2); }
+.pm-bars i.on { background: var(--gold); }
+.pm-shot > .pm-frame { position: relative; flex: 1 1 auto; min-height: 120px; overflow: hidden; border: 1px solid var(--card-border); border-radius: 18px; background: #000; container-type: size; }
+.pm-frame .pm-video, .pm-frame .pm-preview { position: absolute; inset: 0; display: block; width: 100%; height: 100%; }
+.pm-frame .pm-video { object-fit: cover; } /* fills the frame; the photo takes the whole camera view, a little more than shown */
+.pm-frame .pm-preview { object-fit: contain; }
+/* Permit card outline, ID-1 size (85.6 x 54 mm), as big as fits; the rest of the view is dimmed. */
+.pm-guide {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: 86%;
+  width: min(86cqw, 80cqh * 1.586);
+  aspect-ratio: 1.586;
+  border-radius: 14px;
+  box-shadow: 0 0 0 100vmax rgba(5, 9, 20, 0.42);
+  transform: translate(-50%, -50%);
+  pointer-events: none;
+}
+.pm-guide i { position: absolute; width: 28px; height: 28px; border: 0 solid #fff; }
+.pm-guide i:nth-child(1) { top: 0; left: 0; border-top-width: 3px; border-left-width: 3px; border-top-left-radius: 14px; }
+.pm-guide i:nth-child(2) { top: 0; right: 0; border-top-width: 3px; border-right-width: 3px; border-top-right-radius: 14px; }
+.pm-guide i:nth-child(3) { bottom: 0; left: 0; border-bottom-width: 3px; border-left-width: 3px; border-bottom-left-radius: 14px; }
+.pm-guide i:nth-child(4) { right: 0; bottom: 0; border-right-width: 3px; border-bottom-width: 3px; border-bottom-right-radius: 14px; }
+.pm-saved {
+  position: absolute;
+  top: 14px;
+  left: 50%;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 16px 8px 12px;
+  border-radius: 999px;
+  background: rgba(15, 29, 69, 0.94);
+  color: var(--ink);
+  font-size: 15px;
+  font-weight: 700;
+  white-space: nowrap;
+  opacity: 0;
+  transform: translateX(-50%);
+  animation: pmSaved 1.9s ease forwards;
+  pointer-events: none;
+}
+.pm-saved svg, .pm-sent-mark svg { width: 20px; height: 20px; color: var(--good); }
+.pm-saved path, .pm-sent-mark path { stroke-dasharray: 24; stroke-dashoffset: 24; animation: pmTick 0.35s 0.15s ease-out forwards; }
+@keyframes pmSaved {
+  0% { opacity: 0; transform: translate(-50%, -6px); }
+  12%, 78% { opacity: 1; transform: translate(-50%, 0); }
+  100% { opacity: 0; transform: translate(-50%, 0); }
+}
+@keyframes pmTick { to { stroke-dashoffset: 0; } }
+.pm-shot .hint { margin: 10px 4px 0; text-align: center; }
+.pm-shot .error-line { margin: 6px 4px 0; text-align: center; }
+.pm-controls { display: grid; place-items: center; padding-top: 12px; }
+.pm-shutter { display: grid; place-items: center; width: 74px; height: 74px; padding: 0; border: 3px solid var(--gold); border-radius: 50%; background: transparent; cursor: pointer; -webkit-tap-highlight-color: transparent; }
+.pm-shutter span { width: 58px; height: 58px; border-radius: 50%; background: #fff; transition: transform 0.12s ease; }
+.pm-shutter:active span { transform: scale(0.86); }
+.pm-shutter:focus-visible { outline: 2px solid var(--ink); outline-offset: 3px; }
+.pm-actions { padding-top: 12px; }
+.pm-actions .btn { min-height: 54px; }
+.pm-sent { text-align: center; }
+.pm-sent-mark { display: grid; place-items: center; width: 56px; height: 56px; margin: 4px auto 10px; border-radius: 50%; background: rgba(98, 214, 156, 0.14); }
+.pm-sent-mark svg { width: 30px; height: 30px; }
+@media (prefers-reduced-motion: reduce) {
+  .pm-saved { animation-name: pmSavedFade; }
+  .pm-saved path, .pm-sent-mark path { animation: none; stroke-dashoffset: 0; }
+  .pm-shutter span { transition: none; }
+}
+@keyframes pmSavedFade { 0%, 78% { opacity: 1; } 100% { opacity: 0; } }
 .pm-sides { display: grid; gap: 10px; }
 .pm-photo { display: block; width: 100%; border-radius: 10px; background: #000; }

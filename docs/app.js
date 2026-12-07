@@ -14,7 +14,7 @@ import {
 } from './permits.js';
 
 // Bump together with CACHE in sw.js on every release.
-const VERSION = '3.20.1';
+const VERSION = '3.20.2';
 
 const AI_APPS = {
   chatgpt: { label: 'ChatGPT', url: 'https://chatgpt.com/' },
