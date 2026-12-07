@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { randomBytes } from 'node:crypto';
-import { jpegProblem, MAX_BYTES, DAILY_UPLOADS } from '../src/permits.js';
+import { jpegProblem, cleanJpeg, MAX_BYTES, DAILY_UPLOADS } from '../src/permits.js';
 
 const WORKER_DIR = join(dirname(fileURLToPath(import.meta.url)), '..');
 const PORT = 8798;
@@ -107,12 +107,22 @@ test('set up: master admin phone, an admin account, an instructor account, an ol
   assert.equal((await api('/me', { auth: instPhone })).status, 'approved');
 });
 
-test('the JPEG check: real shape passes, others and Exif are refused', () => {
+const hasExif = (b) => b.some((v, i) => v === 0xff && b[i + 1] === 0xe1 && b[i + 4] === 0x45 && b[i + 5] === 0x78);
+
+test('the JPEG check: real shape passes, others are refused, Exif is cut out (not refused)', () => {
   assert.equal(jpegProblem(jpeg()), '');
   assert.equal(jpegProblem(new TextEncoder().encode('<html>hi</html>')), 'not-jpeg');
   assert.equal(jpegProblem(new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])), 'not-jpeg');
   assert.equal(jpegProblem(jpeg().slice(0, -2)), 'not-jpeg', 'cut short');
-  assert.equal(jpegProblem(jpeg(100, { exif: true })), 'has-exif');
+  const withExif = jpeg(100, { exif: true });
+  const c = cleanJpeg(withExif);
+  assert.equal(c.problem, '');
+  assert.equal(c.bytes.length, withExif.length - 10, 'only the 10-byte Exif block is gone');
+  assert.ok(!hasExif(c.bytes));
+  assert.deepEqual([...c.bytes.slice(0, 20)], [...withExif.slice(0, 20)], 'SOI and JFIF kept');
+  assert.deepEqual([...c.bytes.slice(20)], [...withExif.slice(30)], 'image data untouched');
+  const plain = jpeg();
+  assert.deepEqual([...cleanJpeg(plain).bytes], [...plain], 'nothing to cut: same bytes');
 });
 
 let studentId;
@@ -124,13 +134,14 @@ test('an instructor starts a record and uploads front and back; gets nothing bac
   assert.deepEqual(Object.keys(s).sort(), ['http', 'studentId'], 'no name or "already on file" hint comes back');
   studentId = s.studentId;
   for (const side of ['front', 'back']) {
-    const r = await api(`/permits/upload?student=${studentId}&side=${side}`, { raw: jpeg(5000), auth: inst });
+    // The back carries an Exif block, as iPhone Safari's canvas JPEGs do: accepted, stored without it.
+    const r = await api(`/permits/upload?student=${studentId}&side=${side}`, { raw: jpeg(5000, { exif: side === 'back' }), auth: inst });
     assert.equal(r.http, 200, r.error);
     assert.deepEqual(r, { ok: true, side, http: 200 });
   }
 });
 
-test('too big, not JPEG, wrong type header and Exif photos are refused', async () => {
+test('too big, not JPEG and wrong type header are refused', async () => {
   const big = jpeg(MAX_BYTES + 10);
   assert.equal((await api(`/permits/upload?student=${studentId}&side=front`, { raw: big, auth: inst })).code, 'too-big');
   const png = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3]);
@@ -138,7 +149,6 @@ test('too big, not JPEG, wrong type header and Exif photos are refused', async (
   assert.equal(r.http, 415);
   assert.equal(r.code, 'not-jpeg');
   assert.equal((await api(`/permits/upload?student=${studentId}&side=front`, { raw: jpeg(), type: 'image/png', auth: inst })).code, 'not-jpeg');
-  assert.equal((await api(`/permits/upload?student=${studentId}&side=front`, { raw: jpeg(100, { exif: true }), auth: inst })).code, 'has-exif');
   assert.equal((await api(`/permits/upload?student=${studentId}&side=middle`, { raw: jpeg(), auth: inst })).http, 400);
 });
 
@@ -181,7 +191,10 @@ test('an admin finds the student by part of the name and views both photos; each
   assert.equal(photo.type, 'image/jpeg');
   assert.match(photo.cache, /no-store/);
   assert.equal(jpegProblem(photo.bytes), '');
-  assert.equal((await api(`/admin/permits/photo/${s.back.id}`, { auth: admin })).http, 200);
+  const back = await api(`/admin/permits/photo/${s.back.id}`, { auth: admin });
+  assert.equal(back.http, 200);
+  assert.equal(jpegProblem(back.bytes), '');
+  assert.ok(!hasExif(back.bytes), 'the stored back has no Exif block');
   assert.equal((await api('/admin/permits?q=nobody here', { auth: admin })).students.length, 0);
   assert.equal((await api('/admin/permits?q=j', { auth: admin })).http, 400, 'one letter is too broad');
   assert.equal((await api('/admin/permits?q=%25', { auth: admin })).http, 400, 'a bare wildcard is too broad');

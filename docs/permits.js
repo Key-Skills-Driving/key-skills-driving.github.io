@@ -13,6 +13,7 @@ let deps = null; // { app, header, backLink, esc, toast, go, api, session, isAdm
 const LONG_SIDE = 1600;
 const QUALITY = 0.8;
 const MAX_BYTES = 1.5 * 1024 * 1024;
+const CHECK = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7.5" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/></svg>';
 
 // In memory only, for the one permit being taken.
 let cap = null; // { step: 'name'|'front'|'back'|'done', name, studentId, stream, blob, previewUrl, busy, error }
@@ -87,7 +88,7 @@ export function renderPermit() {
   const { app, header, backLink, esc } = deps;
   if (!deps.session()) return deps.go('/sign-in', true);
   cap ||= { step: 'name', name: '' };
-  const title = { name: 'Permit photos', front: 'Front of permit', back: 'Back of permit', done: 'Permit sent' }[cap.step];
+  const title = cap.step === 'done' ? 'Permit sent' : 'Permit photos'; // the step line says front or back
   let body = '';
   if (cap.step === 'name') {
     body = `<section class="card">
@@ -100,29 +101,41 @@ export function renderPermit() {
       </section>`;
   } else if (cap.step === 'front' || cap.step === 'back') {
     const side = cap.step;
+    const n = side === 'front' ? 1 : 2;
+    const steps = `<div class="pm-steps"><span><b>${side === 'front' ? 'Front' : 'Back'}</b> · ${n} of 2</span>
+        <span class="pm-bars" aria-hidden="true"><i class="${n === 1 ? 'on' : 'done'}"></i><i class="${n === 2 ? 'on' : ''}"></i></span></div>`;
+    // "Front saved" shows once, over the back's camera, then fades (styles.css .pm-saved).
+    const saved = cap.saved && !cap.previewUrl ? `<div class="pm-saved" role="status">${CHECK}Front saved</div>` : '';
+    cap.saved = '';
     body = cap.previewUrl
-      ? `<section class="card pm-shot">
-          <img class="pm-preview" src="${esc(cap.previewUrl)}" alt="The ${side} of the permit, as taken">
+      ? `<section class="pm-shot">
+          ${steps}
+          <div class="pm-frame"><img class="pm-preview" src="${esc(cap.previewUrl)}" alt="The ${side} of the permit, as taken"></div>
           <p class="hint">Can you read every line? If not, retake it.</p>
           ${cap.error ? `<p class="error-line">${esc(cap.error)}</p>` : ''}
-          <div class="two">
-            <button class="btn" data-action="pm-retake"${cap.busy ? ' disabled' : ''}>Retake</button>
-            <button class="btn btn-primary" data-action="pm-send"${cap.busy ? ' disabled' : ''}>${cap.busy ? 'Sending…' : `Send ${side}`}</button>
+          <div class="two pm-actions">
+            <button class="btn btn-outline" data-action="pm-retake"${cap.busy ? ' disabled' : ''}>Retake</button>
+            <button class="btn btn-white" data-action="pm-send"${cap.busy ? ' disabled' : ''}>${cap.busy ? 'Sending…' : `Send ${side}`}</button>
           </div>
         </section>`
-      : `<section class="card pm-shot">
-          <div class="pm-frame"><video id="pm-video" class="pm-video" autoplay playsinline muted></video></div>
-          <p class="hint">Lay the permit flat in good light and fill the frame with the ${side}.</p>
+      : `<section class="pm-shot">
+          ${steps}
+          <div class="pm-frame"><video id="pm-video" class="pm-video" autoplay playsinline muted></video>
+            <div class="pm-guide" aria-hidden="true"><i></i><i></i><i></i><i></i></div>${saved}</div>
+          <p class="hint">Line the ${side} up inside the corners, flat and in good light.</p>
           ${cap.error ? `<p class="error-line">${esc(cap.error)}</p>` : ''}
-          <button class="btn btn-primary btn-block" data-action="pm-snap">Take ${side} photo</button>
+          <div class="pm-controls"><button class="pm-shutter" data-action="pm-snap" aria-label="Take ${side} photo"><span></span></button></div>
         </section>`;
   } else {
-    body = `<section class="card">
+    body = `<section class="card pm-sent">
+        <div class="pm-sent-mark">${CHECK}</div>
         <p class="ok-line">Front and back sent to the office. Nothing was kept on this phone.</p>
-        <button class="btn btn-primary btn-block" data-action="pm-done">Done</button>
+        <button class="btn btn-white btn-block" data-action="pm-done">Done</button>
       </section>`;
   }
-  app.innerHTML = `${header({ left: backLink('/', 'Lesson'), title })}<main class="view permit">${body}</main>`;
+  // The camera and preview steps fill exactly one screen (styles.css .pm-cam), so the button is never below the fold.
+  const fit = cap.step === 'front' || cap.step === 'back' ? ' pm-cam' : '';
+  app.innerHTML = `${header({ left: backLink('/', 'Lesson'), title })}<main class="view permit${fit}">${body}</main>`;
   const video = app.querySelector('#pm-video');
   if (video && cap.stream) video.srcObject = cap.stream;
 }
@@ -172,10 +185,32 @@ async function snap() {
     cap.error = "Couldn't take the photo. Try again.";
     return renderPermit();
   }
-  cap.blob = blob;
+  cap.blob = await stripMeta(blob);
   cap.previewUrl = URL.createObjectURL(blob);
   cap.error = '';
   renderPermit();
+}
+
+// iPhone Safari's canvas JPEGs carry a small Exif block of their own (no location, but the server used to
+// refuse any). Cut out APP1 (Exif/XMP), APP13 (IPTC) and comments before anything is sent; the server does
+// the same. A JPEG this can't read is sent as it is and the server judges it.
+async function stripMeta(blob) {
+  const b = new Uint8Array(await blob.arrayBuffer());
+  if (b[0] !== 0xff || b[1] !== 0xd8) return blob;
+  const keep = [b.subarray(0, 2)];
+  let i = 2;
+  while (i + 4 <= b.length && b[i] === 0xff) {
+    const marker = b[i + 1];
+    if (marker === 0xda) {
+      keep.push(b.subarray(i));
+      return new Blob(keep, { type: 'image/jpeg' });
+    }
+    const len = (b[i + 2] << 8) | b[i + 3];
+    if (len < 2 || i + 2 + len > b.length) return blob;
+    if (marker !== 0xe1 && marker !== 0xed && marker !== 0xfe) keep.push(b.subarray(i, i + 2 + len));
+    i += 2 + len;
+  }
+  return blob;
 }
 
 async function send() {
@@ -191,6 +226,7 @@ async function send() {
     dropShot();
     if (cap.step === 'front') {
       cap.step = 'back';
+      cap.saved = 'front';
     } else {
       stopCamera();
       cap.name = '';
