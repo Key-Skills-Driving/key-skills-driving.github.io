@@ -449,8 +449,9 @@ export async function createAccount(env, who, input, now) {
   const name = text(input.name, 40, 'name');
   const username = cleanUsername(input.username);
   if (!USERNAME.test(username)) throw new Refusal(400, 'Usernames are 2 to 40 letters, numbers, dots, dashes or underscores, like firstname.l');
-  const role = input.role === 'admin' ? 'admin' : 'instructor';
-  if (role === 'admin' && !isOwnerCaller(who)) throw new Refusal(403, 'Only the master admin can make admins.');
+  // 'office': the PC office portal only (plans/office-portal.md), for office staff who don't teach.
+  const role = ['admin', 'office'].includes(input.role) ? input.role : 'instructor';
+  if (role !== 'instructor' && !isOwnerCaller(who)) throw new Refusal(403, role === 'admin' ? 'Only the master admin can make admins.' : 'Only the master admin can make office accounts.');
   if (await env.DB.prepare('SELECT 1 FROM accounts WHERE username = ?').bind(username).first()) throw new Refusal(409, 'That username is taken. Try adding a number or another letter.');
   const count = await env.DB.prepare('SELECT COUNT(*) AS n FROM accounts').first();
   if (count.n >= 200) throw new Refusal(409, 'There are already 200 accounts. Turn off old ones first.');
@@ -514,7 +515,7 @@ export async function endSession(env, who, input, now) {
 export async function setRole(env, who, input, now) {
   if (!isOwnerCaller(who)) throw new Refusal(403, 'Only the master admin can make or remove admins.');
   const t = await target(env, input.id);
-  const role = input.role === 'admin' ? 'admin' : 'instructor';
+  const role = ['admin', 'office'].includes(input.role) ? input.role : 'instructor';
   if (t.role === 'owner') throw new Refusal(403, 'The master admin is always an admin. Pass the role on first.');
   await env.DB.prepare('UPDATE accounts SET role = ? WHERE id = ?').bind(role, t.id).run();
   await log(env, now, actorOf(who), 'role-change', t.id, `${t.username}: ${t.role} -> ${role}`);

@@ -27,6 +27,13 @@ export function requireAdminAccount(who) {
   if (!isAdmin(who)) throw new Refusal(403, 'Only an admin can do that.');
 }
 
+// Admins or office accounts (the PC portal). Office accounts only ever reach portal routes (index.js).
+export const isStaff = (who) => who?.kind === 'account' && (isAdmin(who) || who.account.role === 'office');
+export function requireStaff(who) {
+  requireAccount(who);
+  if (!isStaff(who)) throw new Refusal(403, 'Only an admin or the office can do that.');
+}
+
 // Starts one student's permit record. Always a new row: whether that name is already on file is never
 // told to an instructor. Returns only the random id, used for the two uploads.
 export async function startStudent(env, who, input, now) {
@@ -155,7 +162,7 @@ async function readCapped(request, max) {
 
 // Admins: students whose name contains the search (2+ letters), newest first, with their photo ids.
 export async function search(env, who, url, now) {
-  requireAdminAccount(who);
+  requireStaff(who);
   const q = nameKey(String(url.searchParams.get('q') || '').slice(0, 80));
   if (q.length < 2) throw new Refusal(400, 'Type at least 2 letters of the name.');
   const like = `%${q.replace(/[\\%_]/g, (c) => `\\${c}`)}%`;
@@ -188,8 +195,8 @@ const realDate = (s) => {
 
 // Admins: record (or clear, with '') the day a student completed the course; delete_on follows from it.
 // Nothing is deleted here: the monthly deletion job (not built yet) goes by delete_on.
-export async function setCompleted(env, who, input, now) {
-  requireAdminAccount(who);
+export async function setCompleted(env, who, input, now, { via = '' } = {}) {
+  requireStaff(who);
   const id = String(input.id || '');
   const date = typeof input.date === 'string' ? input.date.trim() : '';
   if (!ID.test(id)) throw new Refusal(404, 'That permit record is no longer on file.');
@@ -200,14 +207,16 @@ export async function setCompleted(env, who, input, now) {
   if (!row) throw new Refusal(404, 'That permit record is no longer on file.');
   if (date && row.course_start && date < row.course_start) throw new Refusal(400, 'The completion date is before the course started.');
   const deleteOn = date ? deleteOnFor(date) : null;
-  await env.DB.prepare('UPDATE students SET course_completed = ?, delete_on = ? WHERE id = ?').bind(date || null, deleteOn, id).run();
-  await log(env, now, who.account.id, 'permit-completed', id, date || 'cleared');
-  return { id, completed: date, deleteOn: deleteOn || '' };
+  // Who set it and when stays with the record (shown in the office portal); clearing it is recorded too.
+  await env.DB.prepare('UPDATE students SET course_completed = ?, delete_on = ?, completed_by = ?, completed_at = ? WHERE id = ?')
+    .bind(date || null, deleteOn, who.account.id, now, id).run();
+  await log(env, now, who.account.id, 'permit-completed', id, `${date || 'cleared'}${via ? `, ${via}` : ''}`);
+  return { id, completed: date, deleteOn: deleteOn || '', completedBy: who.account.name, completedAt: now };
 }
 
 // Admins: one photo's bytes, never cached anywhere. Every view is logged.
 export async function view(env, who, id, now) {
-  requireAdminAccount(who);
+  requireStaff(who);
   if (!env.PERMITS) throw new Refusal(503, "Permit photos aren't set up on the school server yet.");
   const row = ID.test(id) ? await env.DB.prepare('SELECT id, r2_key, student_id, side FROM permits WHERE id = ?').bind(id).first() : null;
   if (!row) throw new Refusal(404, 'That photo is no longer on file.');

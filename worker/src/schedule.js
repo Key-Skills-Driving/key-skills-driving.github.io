@@ -12,7 +12,7 @@
 import { Refusal, sha256 } from './util.js';
 import { log } from './accounts.js';
 import { sendPush } from './push.js';
-import { requireAdminAccount } from './permits.js';
+import { requireStaff } from './permits.js';
 import { ADAPTERS, parseSchedule, ScheduleFormatError } from './schedule-adapters.js';
 
 const DAY = 864e5;
@@ -93,7 +93,7 @@ export async function notifyInstructor(env, accountId, items) {
 // ---------- import ----------
 
 export async function importSchedule(env, who, input, now) {
-  requireAdminAccount(who);
+  requireStaff(who);
   const raw = typeof input.text === 'string' ? input.text : '';
   if (!raw.trim()) throw new Refusal(400, 'Choose the schedule export file first.');
   if (raw.length > MAX_TEXT) throw new Refusal(413, 'That file is too big (1 MB at most). Export a week or two at a time.');
@@ -174,7 +174,7 @@ export async function dailyCheck(env, now, { day = azDay(now), notify = notifyIn
 
 // An admin running the same check by hand (Settings > Permits > Run today's check).
 export async function runCheckNow(env, who, now) {
-  requireAdminAccount(who);
+  requireStaff(who);
   const summary = await dailyCheck(env, now);
   await log(env, now, who.account.id, 'permit-check', summary.day, `${summary.missing} missing, ${summary.newAlerts} new`);
   return summary;
@@ -193,7 +193,7 @@ export function cleanUpStatements(env, now) {
 
 // range 'today' or 'week' (today and the next 6 days). q: part of the student's name (optional).
 export async function missingList(env, who, url, now) {
-  requireAdminAccount(who);
+  requireStaff(who);
   const range = url.searchParams.get('range') === 'week' ? 'week' : 'today';
   const from = azDay(now);
   const to = azDay(now, range === 'week' ? 6 : 0);

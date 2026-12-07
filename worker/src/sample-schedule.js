@@ -8,7 +8,7 @@
 import SAMPLE_CSV from '../mock/tds-schedule-mock.csv';
 import { sha256 } from './util.js';
 import { log } from './accounts.js';
-import { requireAdminAccount } from './permits.js';
+import { requireStaff } from './permits.js';
 import { parseSchedule } from './schedule-adapters.js';
 import { azDay, matchKey } from './schedule.js';
 
@@ -25,7 +25,7 @@ const clearStatements = (env) => [
 ];
 
 export async function loadSample(env, who, now) {
-  requireAdminAccount(who);
+  requireStaff(who);
   const { lessons } = parseSchedule('mock', SAMPLE_CSV);
   const by = Math.round((Date.parse(`${azDay(now)}T00:00:00Z`) - Date.parse(`${SAMPLE_FIRST_DAY}T00:00:00Z`)) / DAY);
   const rows = [];
@@ -54,7 +54,7 @@ export async function loadSample(env, who, now) {
 }
 
 export async function clearSample(env, who, now) {
-  requireAdminAccount(who);
+  requireStaff(who);
   const res = await env.DB.batch(clearStatements(env));
   const removed = res[1]?.meta?.changes ?? 0;
   await log(env, now, who.account.id, 'schedule-sample', 'clear', `${removed} lessons removed`);

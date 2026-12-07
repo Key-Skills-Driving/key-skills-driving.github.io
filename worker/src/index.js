@@ -18,6 +18,7 @@ import * as acc from './accounts.js';
 import * as permits from './permits.js';
 import * as schedule from './schedule.js';
 import * as sample from './sample-schedule.js';
+import * as portal from './portal.js';
 
 const APP_ORIGIN = 'https://key-skills-driving.github.io';
 const DEV_ORIGIN = 'http://localhost:5173';
@@ -30,6 +31,18 @@ const DAILY_LIMIT = 200; // breakdowns per phone (or account) per day, so one lo
 const MAX_WAITING = 50;
 // What a signed-in phone may still ask while it owes a new password, a new PIN or the PIN.
 const WHILE_LOCKED = new Set(['GET /me', 'POST /auth/password', 'POST /auth/pin-set', 'POST /auth/pin', 'POST /auth/sign-out']);
+// The office portal (/portal/api/<route>, portal.js) reaches only these, plus photo views. Office accounts
+// reach nothing else, anywhere.
+const PORTAL_ROUTES = new Set([
+  'POST /auth/sign-in', ...WHILE_LOCKED,
+  'GET /office/overview', 'GET /office/day', 'GET /office/students', 'GET /office/instructors',
+  'POST /office/verify', 'POST /office/resolve', 'POST /office/completed',
+  'GET /admin/schedule/formats', 'POST /admin/schedule/import', 'POST /admin/schedule/check',
+  'POST /admin/schedule/sample', 'POST /admin/schedule/sample/clear',
+]);
+const PHOTO = '/admin/permits/photo/';
+// Portal pages: same-origin scripts and styles only; photos are shown from blob: addresses.
+const PORTAL_CSP = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' blob:; connect-src 'self'; manifest-src 'self'; font-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
 
 export default {
   // Daily at 10:17 UTC (03:17 Arizona, before the first lessons): old sign-in tries, ended sessions and
@@ -43,6 +56,8 @@ export default {
   },
 
   async fetch(request, env, ctx) {
+    const { pathname } = new URL(request.url);
+    if (pathname === '/portal' || pathname.startsWith('/portal/')) return portalFetch(request, env, ctx);
     const origin = request.headers.get('Origin') || '';
     const cors = allowedOrigin(origin, request) ? { 'Access-Control-Allow-Origin': origin, Vary: 'Origin' } : {};
     if (request.method === 'OPTIONS') {
@@ -70,13 +85,54 @@ export default {
   },
 };
 
+// ---------- the office portal (/portal/) ----------
+// Pages come from Workers static assets (worker/public/portal/), data from /portal/api/<route>, all behind
+// Cloudflare Access (checked here too, portal.accessEmail) and then the same account sign-in as phones.
+async function portalFetch(request, env, ctx) {
+  const url = new URL(request.url);
+  const local = isLocal(request);
+  const testNow = env.TEST_CLOCK === '1' ? Number(request.headers.get('X-Test-Now')) : 0;
+  const now = testNow || Date.now();
+  const isApi = url.pathname.startsWith('/portal/api/');
+  try {
+    // Same origin only: the portal's own page, never another site.
+    const origin = request.headers.get('Origin');
+    if (origin && origin !== url.origin) throw new Refusal(403, 'The office portal only works from its own page.');
+    const email = await portal.accessEmail(request, env, local, now);
+    if (!isApi) {
+      if (url.pathname === '/portal') return Response.redirect(`${url.origin}/portal/`, 301);
+      if (!env.ASSETS) throw new Refusal(404, 'Not found.');
+      const res = await env.ASSETS.fetch(request);
+      const out = new Response(res.body, res);
+      out.headers.set('Content-Security-Policy', PORTAL_CSP);
+      out.headers.set('X-Content-Type-Options', 'nosniff');
+      out.headers.set('Referrer-Policy', 'no-referrer');
+      out.headers.set('Cache-Control', 'no-cache');
+      return out;
+    }
+    const body = await handle(request, env, ctx, now, { path: url.pathname.slice('/portal/api'.length), email });
+    if (body instanceof Response) return body;
+    return reply(body, 200, {});
+  } catch (err) {
+    if (err instanceof Refusal) {
+      if (!isApi) return new Response(`KS Glovebox office portal: ${err.message}`, { status: err.status, headers: { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' } });
+      return reply(err.code ? { error: err.message, code: err.code } : { error: err.message }, err.status, {});
+    }
+    console.error('portal error:', err?.message || err);
+    return reply({ error: 'Something went wrong on the school server. Try again.' }, 500, {});
+  }
+}
+
 function reply(body, status, headers) {
   return new Response(JSON.stringify(body), { status, headers: { ...headers, 'Content-Type': 'application/json', 'Cache-Control': 'no-store' } });
 }
 
-async function handle(request, env, ctx, now) {
-  const { pathname } = new URL(request.url);
+// `office` is set for portal requests: { path: the route after /portal/api, email: the Access sign-in }.
+async function handle(request, env, ctx, now, office = null) {
+  const pathname = office ? office.path : new URL(request.url).pathname;
   const route = `${request.method} ${pathname}`;
+  if (office && !PORTAL_ROUTES.has(route) && !(request.method === 'GET' && pathname.startsWith(PHOTO))) throw new Refusal(404, 'Not found.');
+  if (!office && pathname.startsWith('/office/')) throw new Refusal(404, 'Not found.');
   // A permit photo arrives as raw JPEG bytes, read by permits.upload, not as JSON.
   const isUpload = route === 'POST /permits/upload';
   const input = request.method === 'POST' && !isUpload ? await readJson(request) : {};
@@ -98,8 +154,29 @@ async function handle(request, env, ctx, now) {
       throw new Refusal(401, why, `needs-${who.needs}`);
     }
     if (!who.needs) await acc.touch(env, who, now);
+    // Office accounts are for the PC portal only: no breakdowns, routes, uploads or phone admin screens.
+    if (who.account.role === 'office' && !office && route !== 'POST /auth/sign-out') throw new Refusal(403, 'Office accounts work in the office portal on the PC, not in the phone app.', 'office-only');
   }
+  if (office && who.kind !== 'account') throw new Refusal(401, 'Sign in with your account.', 'signed-out');
+  if (office && !who.needs && !permits.isStaff(who)) throw new Refusal(403, 'The office portal is for admins and office staff.', 'not-staff');
   const phone = who;
+  const url = new URL(request.url);
+
+  // The office portal's own screens and hand confirmations (portal.js).
+  if (office) {
+    const email = office.email;
+    switch (route) {
+      case 'GET /me': return { ...acc.accountMe(who), accessEmail: email };
+      case 'GET /office/overview': return portal.overview(env, who, now, email);
+      case 'GET /office/day': return portal.dayView(env, who, url, now, email);
+      case 'GET /office/students': return portal.studentList(env, who, url, now, email);
+      case 'GET /office/instructors': return portal.instructorList(env, who, now, email);
+      case 'POST /office/verify': return portal.verifyPhoto(env, who, input, now, email);
+      case 'POST /office/resolve': return portal.resolveFlag(env, who, input, now, email);
+      case 'POST /office/completed': return portal.completed(env, who, input, now, email);
+      default: // the shared routes below (sign-in steps, photos, schedule)
+    }
+  }
 
   // Permit photos: signed-in accounts only. Instructors start a record and upload; only admins search and view.
   if (route === 'GET /admin/permits') return permits.search(env, who, new URL(request.url), now);
@@ -111,7 +188,7 @@ async function handle(request, env, ctx, now) {
     case 'POST /permits/upload': return permits.upload(env, who, request, now);
     case 'POST /admin/permits/completed': return permits.setCompleted(env, who, input, now);
     // The lesson schedule (admin accounts only: it has students' names) and the morning check run by hand.
-    case 'GET /admin/schedule/formats': permits.requireAdminAccount(who); return schedule.formats();
+    case 'GET /admin/schedule/formats': permits.requireStaff(who); return schedule.formats();
     case 'POST /admin/schedule/import': return schedule.importSchedule(env, who, input, now);
     case 'POST /admin/schedule/check': return schedule.runCheckNow(env, who, now);
     // The sample schedule (fake names) for trying the screens; removed with Clear sample schedule.

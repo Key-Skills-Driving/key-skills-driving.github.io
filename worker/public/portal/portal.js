@@ -1,0 +1,478 @@
+// KS Glovebox office portal (plans/office-portal.md). Plain JS, no build step.
+// Talks only to /portal/api/* on this same address, signed in with a Glovebox account
+// ("Authorization: Session <id>:<token>", kept in this PC's localStorage). Cloudflare Access sits in front.
+// Every name and every server text goes through esc().
+
+const KEY = 'ksdsPortalSession';
+const app = document.getElementById('app');
+const state = { me: null, overview: null };
+let installPrompt = null;
+
+window.addEventListener('beforeinstallprompt', (e) => {
+  e.preventDefault();
+  installPrompt = e;
+});
+
+// ---------- helpers ----------
+
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const $ = (sel, root = document) => root.querySelector(sel);
+const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
+const DAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+const dayDate = (d) => new Date(`${d}T12:00:00Z`);
+const niceDay = (d) => { const t = dayDate(d); return `${DAYS[t.getUTCDay()]} ${MONTHS[t.getUTCMonth()]} ${t.getUTCDate()}`; };
+const longDay = (d) => { const t = dayDate(d); return `${['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'][t.getUTCDay()]}, ${MONTHS[t.getUTCMonth()]} ${t.getUTCDate()}, ${t.getUTCFullYear()}`; };
+const niceTime = (hhmm) => { const [h, m] = hhmm.split(':').map(Number); return `${h % 12 || 12}:${String(m).padStart(2, '0')} ${h < 12 ? 'am' : 'pm'}`; };
+const shiftDay = (d, by) => new Date(Date.parse(`${d}T00:00:00Z`) + by * 864e5).toISOString().slice(0, 10);
+// Arizona has no daylight saving: shown in Arizona time whatever the PC's clock zone.
+const when = (ms) => (ms ? new Date(ms).toLocaleString('en-US', { timeZone: 'America/Phoenix', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }) : '');
+const ago = (ms) => {
+  if (!ms) return 'never';
+  const m = Math.round((Date.now() - ms) / 60000);
+  if (m < 2) return 'just now';
+  if (m < 60) return `${m} min ago`;
+  const h = Math.round(m / 60);
+  if (h < 36) return `${h} hr ago`;
+  return `${Math.round(h / 24)} days ago`;
+};
+const SIDES = { both: 'front and back', front: 'front', back: 'back' };
+const ROLE = { owner: 'Master admin', admin: 'Admin', office: 'Office', instructor: 'Instructor' };
+
+function toast(msg, bad = false) {
+  $('.toast')?.remove();
+  const t = document.createElement('div');
+  t.className = `toast${bad ? ' bad' : ''}`;
+  t.textContent = msg;
+  document.body.append(t);
+  setTimeout(() => t.remove(), bad ? 6000 : 3000);
+}
+
+class ApiError extends Error {
+  constructor(message, status, code) { super(message); this.status = status; this.code = code; }
+}
+
+async function api(path, body) {
+  const headers = {};
+  const s = localStorage.getItem(KEY);
+  if (s) headers.Authorization = `Session ${s}`;
+  if (body) headers['Content-Type'] = 'application/json';
+  let res;
+  try {
+    res = await fetch(`/portal/api${path}`, { method: body ? 'POST' : 'GET', headers, body: body ? JSON.stringify(body) : undefined, cache: 'no-store' });
+  } catch {
+    // Also what an ended Access sign-in looks like (its redirect to the sign-in page is refused here).
+    throw new ApiError("Can't reach the school server. Check the internet, or reload the page if the office sign-in has ended.", 0, 'offline');
+  }
+  // Access sends its own sign-in page when its session has ended.
+  if (res.redirected || (res.headers.get('Content-Type') || '').includes('text/html')) {
+    location.reload();
+    throw new ApiError('Office sign-in needed.', 403, 'access');
+  }
+  if ((res.headers.get('Content-Type') || '').startsWith('image/')) return res.blob();
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    const err = new ApiError(data.error || `The server said ${res.status}.`, res.status, data.code || '');
+    if (['signed-out'].includes(err.code)) { localStorage.removeItem(KEY); state.me = null; gate('signin', err.message); }
+    else if (/^needs-/.test(err.code)) { gate(err.code.slice(6)); }
+    throw err;
+  }
+  return data;
+}
+
+// Runs an action; shows its error as a toast unless the sign-in screens took over.
+async function act(fn) {
+  try {
+    return await fn();
+  } catch (err) {
+    if (!(err instanceof ApiError) || !(err.code === 'signed-out' || /^needs-/.test(err.code) || err.code === 'access')) toast(err.message, true);
+    return undefined;
+  }
+}
+
+// ---------- sign-in steps ----------
+
+const GATES = {
+  signin: { title: 'Office sign-in', text: 'Sign in with your Glovebox account.', fields: [['username', 'Username', 'text', 'username'], ['password', 'Password', 'password', 'current-password']], button: 'Sign in' },
+  password: { title: 'Choose your password', text: 'At least 10 characters. A short phrase is easiest.', fields: [['password', 'New password', 'password', 'new-password'], ['again', 'Type it again', 'password', 'new-password']], button: 'Save password' },
+  'pin-set': { title: 'Set a PIN for this PC', text: '6 numbers. You\'ll use it to unlock the portal after 12 hours away.', fields: [['pin', 'PIN', 'password', 'off']], button: 'Save PIN' },
+  pin: { title: 'Unlock', text: 'Type your 6-number PIN for this PC.', fields: [['pin', 'PIN', 'password', 'off']], button: 'Unlock' },
+};
+
+function gate(kind, message = '') {
+  const g = GATES[kind] || GATES.signin;
+  app.className = '';
+  app.innerHTML = `<div class="gate"><form class="card" novalidate>
+    <h1><img src="icons/icon-192.png" alt="">${esc(g.title)}</h1><p>${esc(g.text)}</p>
+    ${g.fields.map(([name, label, type, ac]) => `<label for="f-${name}">${esc(label)}</label>
+      <input id="f-${name}" name="${name}" type="${type}" autocomplete="${ac}" ${name === 'pin' ? 'inputmode="numeric" maxlength="6"' : ''} required>`).join('')}
+    <button class="btn primary" type="submit">${esc(g.button)}</button>
+    ${kind !== 'signin' ? '<button class="link" type="button" data-out>Sign out</button>' : ''}
+    <div class="err">${esc(message)}</div></form></div>`;
+  const form = $('form', app);
+  $('input', form).focus();
+  $('[data-out]', form)?.addEventListener('click', signOut);
+  form.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const v = Object.fromEntries(new FormData(form));
+    const err = $('.err', form);
+    err.textContent = '';
+    const button = $('button[type=submit]', form);
+    button.disabled = true;
+    try {
+      let me;
+      if (kind === 'signin') {
+        const r = await api('/auth/sign-in', { username: v.username, password: v.password, label: 'Office PC' });
+        localStorage.setItem(KEY, r.session);
+        me = r;
+      } else if (kind === 'password') {
+        if (v.password !== v.again) throw new ApiError("The two passwords don't match.", 400, 'local');
+        me = await api('/auth/password', { password: v.password });
+      } else if (kind === 'pin-set') {
+        me = await api('/auth/pin-set', { pin: v.pin });
+      } else {
+        me = await api('/auth/pin', { pin: v.pin });
+      }
+      await afterSignIn(me);
+    } catch (ex) {
+      if (!(ex instanceof ApiError && (/^needs-/.test(ex.code) || ex.code === 'signed-out'))) err.textContent = ex.message;
+      button.disabled = false;
+    }
+  });
+}
+
+async function afterSignIn(me) {
+  if (me.needs) return gate(me.needs);
+  state.me = await api('/me');
+  const role = state.me.account?.role;
+  if (!['admin', 'owner', 'office'].includes(role)) {
+    await api('/auth/sign-out', {}).catch(() => {});
+    localStorage.removeItem(KEY);
+    return gate('signin', 'The office portal is for admins and office staff. Instructors use the phone app.');
+  }
+  route();
+}
+
+async function signOut() {
+  await api('/auth/sign-out', {}).catch(() => {});
+  localStorage.removeItem(KEY);
+  state.me = null;
+  gate('signin', 'Signed out.');
+}
+
+// ---------- shell ----------
+
+const SECTIONS = [
+  ['dashboard', 'Dashboard', '▦'],
+  ['day', 'Today / Calendar', '▤'],
+  ['students', 'Students and permits', '◧'],
+  ['instructors', 'Instructors', '◉'],
+  ['settings', 'Settings', '⚙'],
+];
+
+function shell(active, title, sub = '', tools = '') {
+  const a = state.me?.account || {};
+  const open = state.overview?.flags?.open || 0;
+  app.className = '';
+  app.innerHTML = `<div class="shell">
+    <aside class="side">
+      <div class="brand"><img src="icons/icon-192.png" alt=""><div>KS Glovebox<small>Office portal</small></div></div>
+      <nav class="nav">${SECTIONS.map(([id, label, ico]) => `<a href="#/${id}" class="${id === active ? 'on' : ''}"><span class="ico">${ico}</span>${esc(label)}${id === 'day' && open ? `<span class="count" title="Open missing-photo flags">${open}</span>` : ''}</a>`).join('')}</nav>
+      <div class="side-foot"><b>${esc(a.name || '')}</b>${esc(ROLE[a.role] || '')}${state.me?.accessEmail && state.me.accessEmail !== 'local' ? `<br>${esc(state.me.accessEmail)}` : ''}</div>
+    </aside>
+    <main class="main"><div class="top"><div><h1>${esc(title)}</h1>${sub ? `<div class="sub">${sub}</div>` : ''}</div><div class="grow"></div>${tools}</div><div id="body"><div class="empty">Loading…</div></div></main>
+  </div>`;
+  return $('#body');
+}
+
+function route() {
+  if (!state.me) return;
+  const [, section = 'dashboard', arg = ''] = location.hash.split('/');
+  const go = { dashboard, day, students, instructors, settings }[section] || dashboard;
+  go(decodeURIComponent(arg));
+}
+window.addEventListener('hashchange', route);
+
+// ---------- Dashboard ----------
+
+async function dashboard() {
+  const body = shell('dashboard', 'Dashboard', 'Everything at a glance', '<button class="btn" data-refresh>Refresh</button>');
+  $('[data-refresh]').addEventListener('click', () => dashboard());
+  const o = await act(() => api('/office/overview'));
+  if (!o) return;
+  state.overview = o;
+  // The sidebar's open-flags count, now that it's known.
+  const dayLink = $('.nav a[href="#/day"]');
+  dayLink?.querySelector('.count')?.remove();
+  if (dayLink && o.flags.open) dayLink.insertAdjacentHTML('beforeend', `<span class="count" title="Open missing-photo flags">${o.flags.open}</span>`);
+  const c = o.coverage;
+  const pct = (n) => (c.people ? Math.round((n / c.people) * 100) : 0);
+  const tile = (label, big, note, { cls = '', href = '' } = {}) => `<div class="card tile ${cls} ${href ? 'go' : ''}" ${href ? `data-href="${href}"` : ''}><div class="label">${esc(label)}</div><div class="big">${esc(big)}</div><div class="note">${note}</div></div>`;
+  body.innerHTML = `
+    ${o.lessons.sample ? '<div class="banner">The sample schedule is loaded (fake names). Clear it in Settings once the real TDS export is imported.</div>' : ''}
+    ${!o.lastImport && !o.lessons.sample ? '<div class="banner">No real schedule imported yet: lessons appear here once the TDS export is imported (Settings).</div>' : ''}
+    ${o.lessons.unmatched.length ? `<div class="banner">Schedule names with no account (they get no pings): ${o.lessons.unmatched.map(esc).join(', ')}.</div>` : ''}
+    <div class="grid tiles">
+      <div class="card tile go" data-href="#/students"><div class="label">Permit photo coverage</div><div class="big">${pct(c.both)}%</div>
+        <div class="bar"><span class="b-both" data-w="${pct(c.both)}"></span><span class="b-one" data-w="${pct(c.one)}"></span><span class="b-none" data-w="${pct(c.none)}"></span></div>
+        <div class="legend"><span><i class="b-both"></i>Both ${c.both}</span><span><i class="b-one"></i>One side ${c.one}</span><span><i class="b-none"></i>None ${c.none}</span></div></div>
+      ${tile('Missing photos today', o.lessons.missingToday, `${o.lessons.missingWeek} students this week`, { cls: o.lessons.missingToday ? 'warn' : 'ok', href: `#/day/${o.today}` })}
+      ${tile('Open flags', o.flags.open, `${o.flags.resolved} resolved by hand · ${o.flags.fixed} fixed by a photo (14 days)`, { cls: o.flags.open ? 'warn' : 'ok', href: `#/day/${o.today}` })}
+      ${tile('Lessons', o.lessons.today, `today · ${o.lessons.week} in the next 7 days`, { href: `#/day/${o.today}` })}
+      ${tile('Photos to verify', o.records.unverified, `of ${o.records.photos} on file`, { cls: o.records.unverified ? '' : 'ok', href: '#/students/unverified' })}
+      ${tile('No completion date', o.records.noCompletion, `of ${o.records.total} permit records`, { href: '#/students/nocompletion' })}
+      ${tile('Deleting in 30 days', o.records.deletingSoon, '3 years after completion (R17-5-315)', { cls: o.records.deletingSoon ? 'warn' : '', href: '#/students/deleting' })}
+      ${tile('Team', o.team.instructors, `instructors · ${o.team.admins} admins · ${o.team.office} office`, { href: '#/instructors' })}
+    </div>
+    <div class="grid two">
+      <div class="card"><h2>Today's lessons<span class="grow"></span><a href="#/day/${o.today}" class="small">Open the day</a></h2>${lessonTable(o.upNext, { compact: true })}</div>
+      <div class="card"><h2>Open missing-photo flags<span class="grow"></span><span class="muted small">last 14 days</span></h2>${lessonTable(o.openFlags, { compact: true, showDay: true })}</div>
+    </div>
+    <p class="muted small">Last schedule import: ${o.lastImport ? `${esc(when(o.lastImport.at))} (${esc(o.lastImport.source)})` : 'none yet'}.</p>`;
+  $$('.bar span', body).forEach((s) => { s.style.width = `${s.dataset.w}%`; });
+  $$('[data-href]', body).forEach((t) => t.addEventListener('click', () => { location.hash = t.dataset.href; }));
+  $$('tr[data-day]', body).forEach((r) => r.addEventListener('click', () => { location.hash = `#/day/${r.dataset.day}`; }));
+}
+
+function sideChips(missing) {
+  if (!missing) return '<span class="chip ok">✓ Both on file</span>';
+  if (missing === 'both') return '<span class="chip bad">No photos</span>';
+  return `<span class="chip ok">✓ ${missing === 'front' ? 'Back' : 'Front'}</span> <span class="chip bad">No ${esc(missing)}</span>`;
+}
+
+function flagCell(l) {
+  const f = l.flag;
+  if (f?.resolved) return `<span class="chip ok">Resolved</span><div class="who">${esc(f.resolved.by)} · ${esc(when(f.resolved.at))}${f.resolved.note ? `<br>“${esc(f.resolved.note)}”` : ''}</div>`;
+  if (f && !l.missing) return '<span class="chip ok">Fixed by a photo</span>';
+  if (f) return `<span class="chip bad">Flagged</span><div class="who">${f.checked ? (f.pinged ? `pinged ${f.pinged} phone${f.pinged === 1 ? '' : 's'}` : 'not pinged (pings off on their phones)') : ''}</div>`;
+  if (l.missing) return '<span class="chip plain">Not checked yet</span>';
+  return '';
+}
+
+function lessonTable(list, { compact = false, showDay = false, actions = false } = {}) {
+  if (!list.length) return '<div class="empty">Nothing here.</div>';
+  return `<table><thead><tr>${showDay ? '<th>Day</th>' : ''}<th>Time</th><th>Student</th><th>Instructor</th><th>Permit photos</th><th>Flag</th>${actions ? '<th></th>' : ''}</tr></thead><tbody>
+    ${list.map((l) => `<tr class="${compact ? 'row-go' : ''}" data-day="${esc(l.day)}" data-id="${esc(l.id)}">
+      ${showDay ? `<td class="time">${esc(niceDay(l.day))}</td>` : ''}
+      <td class="time">${esc(niceTime(l.start))}</td>
+      <td>${esc(l.student)}${l.ref ? `<div class="who">${esc(l.ref)}</div>` : ''}</td>
+      <td>${esc(l.instructor)}${!l.matched && !l.sample ? '<div class="who">no account</div>' : ''}${l.sample ? '<div class="who">sample</div>' : ''}</td>
+      <td>${sideChips(l.missing)}</td>
+      <td>${flagCell(l)}</td>
+      ${actions ? `<td>${actionCell(l)}</td>` : ''}</tr>`).join('')}</tbody></table>`;
+}
+
+function actionCell(l) {
+  if (l.flag?.resolved) return '<button class="btn small" data-reopen>Reopen</button>';
+  if (!l.missing) return '';
+  return `<button class="btn small good" data-resolve>Resolve…</button>
+    <div class="resolve hidden"><input type="text" maxlength="200" placeholder="Note (e.g. paper copy in the office)"><button class="btn small primary" data-save>Save</button></div>`;
+}
+
+// ---------- Today / Calendar ----------
+
+async function day(arg) {
+  const body = shell('day', 'Today / Calendar', 'Step through each day’s lessons. ← and → keys move a day.', `<button class="btn" data-today>Today</button>`);
+  const d = await act(() => api(`/office/day${/^\d{4}-\d{2}-\d{2}$/.test(arg) ? `?day=${arg}` : ''}`));
+  if (!d) return;
+  $('[data-today]').addEventListener('click', () => { location.hash = `#/day/${d.today}`; });
+  $('.top h1').textContent = d.day === d.today ? `Today · ${longDay(d.day)}` : longDay(d.day);
+  const flagged = d.lessons.filter((l) => l.missing && !l.flag?.resolved).length;
+  body.innerHTML = `
+    <div class="week">
+      <button class="btn" data-go="${esc(d.prevWeek)}" title="Previous week">‹ Week</button>
+      ${d.strip.map((s) => `<button class="day-cell ${s.day === d.day ? 'on' : ''} ${s.day === d.today ? 'today' : ''}" data-go="${esc(s.day)}">
+        <div class="dname">${esc(niceDay(s.day).split(' ')[0])}</div><div class="dnum">${esc(niceDay(s.day).split(' ').slice(1).join(' '))}</div>
+        <div class="dstats">${s.lessons ? `<span class="chip plain">${s.lessons} lesson${s.lessons === 1 ? '' : 's'}</span>` : '<span class="muted">No lessons</span>'}${s.missing ? `<span class="chip bad">${s.missing} missing</span>` : ''}</div></button>`).join('')}
+      <button class="btn" data-go="${esc(d.nextWeek)}" title="Next week">Week ›</button>
+    </div>
+    <div class="card"><h2>${d.lessons.length} lesson${d.lessons.length === 1 ? '' : 's'}<span class="grow"></span>${flagged ? `<span class="chip bad">${flagged} need${flagged === 1 ? 's' : ''} photos</span>` : d.lessons.length ? '<span class="chip ok">All photos on file or resolved</span>' : ''}</h2>
+      ${lessonTable(d.lessons, { actions: true })}</div>
+    <p class="muted small">“Resolve” records who handled a missing photo and when (e.g. a paper copy is in the office). Resolving a lesson before the 3:17 am check also stops its ping.</p>`;
+  $$('[data-go]', body).forEach((b) => b.addEventListener('click', () => { location.hash = `#/day/${b.dataset.go}`; }));
+  for (const tr of $$('tr[data-id]', body)) {
+    const id = tr.dataset.id;
+    $('[data-resolve]', tr)?.addEventListener('click', (e) => {
+      e.target.classList.add('hidden');
+      const box = $('.resolve', tr);
+      box.classList.remove('hidden');
+      $('input', box).focus();
+    });
+    const save = async () => {
+      const r = await act(() => api('/office/resolve', { lessonId: id, note: $('.resolve input', tr).value }));
+      if (r) { toast('Resolved.'); day(d.day); }
+    };
+    $('[data-save]', tr)?.addEventListener('click', save);
+    $('.resolve input', tr)?.addEventListener('keydown', (e) => { if (e.key === 'Enter') save(); });
+    $('[data-reopen]', tr)?.addEventListener('click', async () => {
+      const r = await act(() => api('/office/resolve', { lessonId: id, undo: true }));
+      if (r) { toast('Reopened.'); day(d.day); }
+    });
+  }
+  dayKeys = (e) => {
+    if (e.target.closest('input, select, textarea')) return;
+    if (e.key === 'ArrowLeft') location.hash = `#/day/${shiftDay(d.day, -1)}`;
+    if (e.key === 'ArrowRight') location.hash = `#/day/${shiftDay(d.day, 1)}`;
+  };
+}
+let dayKeys = null;
+document.addEventListener('keydown', (e) => { if (location.hash.startsWith('#/day') && dayKeys) dayKeys(e); });
+
+// ---------- Students and permits ----------
+
+async function students(arg) {
+  const body = shell('students', 'Students and permits', 'Names show only here, never in pings.');
+  const params = new URLSearchParams();
+  const isFilter = ['recent', 'nocompletion', 'deleting', 'unverified'].includes(arg);
+  if (arg && !isFilter) params.set('q', arg); else params.set('filter', arg || 'recent');
+  const r = await act(() => api(`/office/students?${params}`));
+  if (!r) return;
+  body.innerHTML = `
+    <div class="filters"><input type="search" placeholder="Search a student's name" value="${esc(r.q)}" aria-label="Search">
+      ${r.filters.map((f) => `<button class="chipbtn ${r.filter === f.id ? 'on' : ''}" data-filter="${esc(f.id)}">${esc(f.label)}</button>`).join('')}</div>
+    <div class="card">${r.students.length ? `<table><thead><tr><th>Student</th><th>Front</th><th>Back</th><th>Course completed</th></tr></thead><tbody>
+      ${r.students.map((s) => `<tr data-id="${esc(s.id)}">
+        <td><b>${esc(s.name)}</b><div class="who">Started ${esc(when(s.createdAt))}${s.by ? ` by ${esc(s.by)}` : ''}</div></td>
+        ${['front', 'back'].map((side) => sideCell(s[side], side)).join('')}
+        <td><div class="done-cell"><input type="date" value="${esc(s.completed)}" max="${esc(new Date(Date.now() - 7 * 3600e3).toISOString().slice(0, 10))}" aria-label="Completion date">
+          <button class="btn small" data-done>Save</button>${s.completed ? '<button class="link" data-clear>Clear</button>' : ''}</div>
+          ${s.deleteOn ? `<div class="who">Photos delete on ${esc(niceDay(s.deleteOn))}, ${esc(s.deleteOn.slice(0, 4))}</div>` : '<div class="who">Not deleted while empty</div>'}
+          ${s.completedBy ? `<div class="who">Set by ${esc(s.completedBy.by)} · ${esc(when(s.completedBy.at))}</div>` : ''}</td></tr>`).join('')}</tbody></table>` : `<div class="empty">${r.q ? 'No permit records with that name.' : 'Nothing in this list.'}</div>`}</div>`;
+  const search = $('input[type=search]', body);
+  search.addEventListener('keydown', (e) => {
+    if (e.key !== 'Enter') return;
+    const q = search.value.trim();
+    if (q && q.length < 2) return toast('Type at least 2 letters of the name.', true);
+    location.hash = q ? `#/students/${encodeURIComponent(q)}` : '#/students';
+  });
+  if (r.q) search.focus();
+  $$('[data-filter]', body).forEach((b) => b.addEventListener('click', () => { location.hash = `#/students/${b.dataset.filter}`; }));
+  for (const tr of $$('tr[data-id]', body)) {
+    const id = tr.dataset.id;
+    const date = $('input[type=date]', tr);
+    $('[data-done]', tr).addEventListener('click', async () => {
+      if (!date.value) return toast('Pick the completion date first.', true);
+      const x = await act(() => api('/office/completed', { id, date: date.value }));
+      if (x) { toast(`Saved. Photos delete on ${x.deleteOn}.`); students(arg); }
+    });
+    $('[data-clear]', tr)?.addEventListener('click', async () => {
+      const x = await act(() => api('/office/completed', { id, date: '' }));
+      if (x) { toast('Completion date cleared.'); students(arg); }
+    });
+    for (const b of $$('[data-view]', tr)) b.addEventListener('click', () => viewPhoto(b.dataset.view, `${$('b', tr).textContent}, ${b.dataset.side}`));
+    for (const b of $$('[data-verify]', tr)) {
+      b.addEventListener('click', async () => {
+        const x = await act(() => api('/office/verify', { id: b.dataset.verify, undo: b.dataset.undo === '1' }));
+        if (x) { toast(x.verified ? 'Marked verified.' : 'Verified mark removed.'); students(arg); }
+      });
+    }
+  }
+}
+
+function sideCell(p, side) {
+  if (!p) return '<td class="side-cell"><span class="chip bad">None</span></td>';
+  return `<td class="side-cell">${p.verified ? '<span class="chip ok">✓ Verified</span>' : '<span class="chip gold">On file</span>'}
+    <div class="who">Sent ${esc(when(p.uploadedAt))}${p.by ? ` by ${esc(p.by)}` : ''}</div>
+    ${p.verified ? `<div class="who">Verified by ${esc(p.verified.by)} · ${esc(when(p.verified.at))}</div>` : ''}
+    <div class="acts"><button class="btn small" data-view="${esc(p.id)}" data-side="${side}">View</button>
+      ${p.verified ? `<button class="link" data-verify="${esc(p.id)}" data-undo="1">Undo verify</button>` : `<button class="btn small good" data-verify="${esc(p.id)}">Mark verified</button>`}</div></td>`;
+}
+
+// The photo is fetched with the session and shown from a blob: address; nothing is saved on the PC.
+async function viewPhoto(id, label) {
+  const blob = await act(() => api(`/admin/permits/photo/${id}`));
+  if (!blob) return;
+  const url = URL.createObjectURL(blob);
+  const v = document.createElement('div');
+  v.className = 'viewer';
+  v.innerHTML = `<img alt="Permit photo"><div class="vbar"><span>${esc(label)}</span><button class="btn" data-close>Close (Esc)</button></div>`;
+  $('img', v).src = url;
+  const close = () => { URL.revokeObjectURL(url); v.remove(); document.removeEventListener('keydown', onKey); };
+  const onKey = (e) => { if (e.key === 'Escape') close(); };
+  v.addEventListener('click', (e) => { if (e.target === v || e.target.matches('[data-close]')) close(); });
+  document.addEventListener('keydown', onKey);
+  document.body.append(v);
+}
+
+// ---------- Instructors ----------
+
+async function instructors() {
+  const body = shell('instructors', 'Instructors', 'Accounts, this week’s lessons and open flags. Accounts are made and reset from an admin phone (Settings › Accounts).');
+  const r = await act(() => api('/office/instructors'));
+  if (!r) return;
+  body.innerHTML = `
+    ${r.unmatched.length ? `<div class="banner">In the schedule but with no account (no pings reach them): ${r.unmatched.map((u) => `${esc(u.name)} (${u.lessons})`).join(', ')}.</div>` : ''}
+    <div class="card"><table><thead><tr><th>Name</th><th>Role</th><th>Last sign-in</th><th>Lessons today</th><th>Next 7 days</th><th>Missing photos</th><th>Open flags</th><th>Photos sent (30 days)</th></tr></thead><tbody>
+    ${r.people.map((p) => `<tr><td><b>${esc(p.name)}</b><div class="who">${esc(p.username)}${p.active ? '' : ' · turned off'}</div></td>
+      <td>${esc(ROLE[p.role] || p.role)}</td><td>${esc(ago(p.lastSignIn))}<div class="who">last seen ${esc(ago(p.lastSeen))}</div></td>
+      <td>${p.lessonsToday}</td><td>${p.lessonsWeek}</td>
+      <td>${p.missingWeek ? `<span class="chip bad">${p.missingWeek}</span>` : '0'}</td>
+      <td>${p.openFlags ? `<span class="chip bad">${p.openFlags}</span>` : '0'}</td><td>${p.uploads30}</td></tr>`).join('')}
+    </tbody></table></div>`;
+}
+
+// ---------- Settings ----------
+
+async function settings() {
+  const body = shell('settings', 'Settings');
+  const me = state.me;
+  const a = me.account || {};
+  const formats = await act(() => api('/admin/schedule/formats'));
+  body.innerHTML = `<div class="grid two">
+    <div class="card"><h2>Signed in</h2><dl class="kv">
+      <dt>Name</dt><dd>${esc(a.name)}</dd><dt>Username</dt><dd>${esc(a.username)}</dd><dt>Role</dt><dd>${esc(ROLE[a.role] || a.role)}</dd>
+      <dt>Office sign-in</dt><dd>${esc(me.accessEmail === 'local' ? 'skipped (this PC test server)' : me.accessEmail || '')}</dd></dl>
+      <div class="form-row"><button class="btn" data-signout>Sign out</button>
+      <button class="btn" data-install ${installPrompt ? '' : 'disabled'}>Install as an app</button></div>
+      <p class="muted small">${installPrompt ? 'Installs a Glovebox Office window on this PC (Start menu and taskbar).' : 'Already installed, or use the install icon in the address bar.'}</p></div>
+    <div class="card"><h2>Lesson schedule</h2>
+      <p class="muted small">Import the schedule export: it replaces the lessons on the days the file covers. The real TDS format is added once Earlie sends an export.</p>
+      <div class="form-row"><select data-format>${(formats?.formats || []).map((f) => `<option value="${esc(f.id)}">${esc(f.label)}</option>`).join('')}</select>
+        <input type="file" accept=".csv,text/csv" data-file><button class="btn primary" data-import>Import</button></div>
+      <div class="form-row"><button class="btn" data-check>Run today's check</button>
+        <button class="btn" data-sample>Load sample schedule</button><button class="btn" data-clear>Clear sample schedule</button></div>
+      <div class="muted small" data-out></div></div>
+  </div>`;
+  const out = $('[data-out]', body);
+  $('[data-signout]', body).addEventListener('click', signOut);
+  $('[data-install]', body).addEventListener('click', async () => {
+    if (!installPrompt) return;
+    installPrompt.prompt();
+    await installPrompt.userChoice.catch(() => {});
+    installPrompt = null;
+    settings();
+  });
+  $('[data-import]', body).addEventListener('click', async () => {
+    const file = $('[data-file]', body).files[0];
+    if (!file) return toast('Choose the export file first.', true);
+    if (file.size > 1024 * 1024) return toast('That file is too big (1 MB at most).', true);
+    const r = await act(async () => api('/admin/schedule/import', { format: $('[data-format]', body).value, text: await file.text() }));
+    if (r) out.innerHTML = `Imported ${r.lessons} lessons, ${esc(r.from)} to ${esc(r.to)}.${r.skipped.length ? ` ${r.skipped.length} lines skipped (lines ${r.skipped.slice(0, 10).map((s) => esc(s.line)).join(', ')}).` : ''}${r.unmatchedInstructors.length ? ` No account for: ${r.unmatchedInstructors.map(esc).join(', ')}.` : ''}`;
+  });
+  $('[data-check]', body).addEventListener('click', async () => {
+    const r = await act(() => api('/admin/schedule/check', {}));
+    if (r) out.textContent = `${r.day}: ${r.lessons} lessons, ${r.missing} missing photos, ${r.newAlerts} new flags, ${r.phonesReached} phones pinged.`;
+  });
+  $('[data-sample]', body).addEventListener('click', async () => {
+    const r = await act(() => api('/admin/schedule/sample', {}));
+    if (r) out.textContent = `Sample schedule loaded: ${r.lessons} lessons, ${r.from} to ${r.to} (fake names).`;
+  });
+  $('[data-clear]', body).addEventListener('click', async () => {
+    const r = await act(() => api('/admin/schedule/sample/clear', {}));
+    if (r) out.textContent = `Sample schedule cleared (${r.removed} lessons).`;
+  });
+}
+
+// ---------- start ----------
+
+(async () => {
+  if (!localStorage.getItem(KEY)) return gate('signin');
+  try {
+    const me = await api('/me');
+    await afterSignIn(me);
+  } catch (err) {
+    if (err instanceof ApiError && (err.code === 'signed-out' || /^needs-/.test(err.code) || err.code === 'access')) return;
+    app.className = 'boot';
+    app.textContent = err.message;
+  }
+})();

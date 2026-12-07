@@ -367,7 +367,7 @@ test('admins record course completion; delete_on is completion + 3 years', async
   assert.equal(s.completed, '');
   assert.equal(s.deleteOn, '');
   const set = await api('/admin/permits/completed', { body: { id: s.id, date: '2026-12-01' }, auth: admin });
-  assert.deepEqual(set, { id: s.id, completed: '2026-12-01', deleteOn: '2029-12-01', http: 200 });
+  assert.deepEqual([set.http, set.id, set.completed, set.deleteOn, set.completedBy], [200, s.id, '2026-12-01', '2029-12-01', 'Office Admin']);
   const after = (await api('/admin/permits?q=emma', { auth: admin })).students[0];
   assert.equal(after.completed, '2026-12-01');
   assert.equal(after.deleteOn, '2029-12-01');

@@ -17,6 +17,18 @@ enabled = false
 [vars]
 VAPID_PUBLIC_KEY = "BGtbayMvDc_DHKp20vPVqWRE64MFyZ0uPp7NOvhMYcrA1Anga8AqZSST2tMsBWoamqHDOEuQoMWOn9MTq9DGMX0"
 VAPID_SUBJECT = "https://key-skills-driving.github.io/"
+# The office portal's Cloudflare Access app (plans/office-portal.md). ACCESS_TEAM is the Zero Trust team
+# name (<team>.cloudflareaccess.com), ACCESS_AUD the Access app's "Application Audience (AUD) Tag". Both
+# empty = the live portal stays shut (503); local `wrangler dev` skips Access.
+ACCESS_TEAM = "ksds-notes"
+ACCESS_AUD = "f99239e1cad6ae3888e6ab24ee707251ca46f8e16ab55e159ddfda0645fd514d"
+
+# The office portal's pages (worker/public/portal/), served at /portal/. The worker runs first for every
+# request, so the Access check and the security headers always apply; anything else is the API as before.
+[assets]
+directory = "./public"
+binding = "ASSETS"
+run_worker_first = true
 
 # Once a day: clears old sign-in tries and ended sessions (free plan allows cron triggers).
 [triggers]
