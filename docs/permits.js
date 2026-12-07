@@ -1,12 +1,15 @@
 // Permit photos (plans/permit-photos.md, Part 2, piece 2a).
 //
-// Instructors (#/permit, v3.24.0): the camera opens at once on the BACK of the permit. While it's in view
-// the app reads the AAMVA PDF417 barcode on the phone (zxing-wasm, self-hosted in vendor/zxing-wasm, no
-// cloud), keeps only the first, middle and last name (permit-match.js; the rest of the barcode is dropped
-// on the spot, never stored or sent) and matches it to the instructor's own lessons today and the next 7
-// days (GET /permits/my-lessons). One clear match: the back is sent for that student straight away. Several
-// or none: a quick pick of that day's students, or the name typed (prefilled from the barcode). No read
-// after a few seconds: "Couldn't read barcode" with Try again or Type name. Then the front photo.
+// Instructors (#/permit, v3.24.0, steps split in v3.25.0): 1) Scan barcode: the camera opens at once and
+// reads the AAMVA PDF417 barcode on the back live, on the phone (zxing-wasm, self-hosted in vendor/zxing-wasm,
+// no cloud); they may hold it close. Only the first, middle and last name are kept (permit-match.js; the rest
+// of the barcode is dropped on the spot, never stored or sent) and matched to the instructor's own lessons
+// today and the next 7 days (GET /permits/my-lessons). One clear match: that student is chosen at once.
+// Several or none: a quick pick of that day's students, or the name typed (prefilled from the barcode). No
+// read after a few seconds: "Couldn't read barcode" with Try again or Type name. 2) Photo of the whole back:
+// a close-up decode frame is never saved as the permit photo. Only when the barcode was read from a picture
+// that holds the whole card (barcode small in the frame, see namesIn) is that picture the back, and step 2
+// is skipped. 3) The front photo.
 // Each photo is drawn to a canvas (1600 px on the long side, JPEG quality 0.8), which carries no location
 // or camera details, and is sent at once as bytes to the school server. Nothing is written to this phone
 // (no camera roll, no IndexedDB, no offline queue) and nothing goes to an AI. Instructors can't list or
@@ -25,9 +28,10 @@ const SCAN_GAP_MS = 200; // pause between decode attempts
 const CHECK = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7.5" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/></svg>';
 
 // In memory only, for the one permit being taken.
-// { step: 'back'|'who'|'front'|'done', stream, camError, blob, previewUrl, busy, error,
-//   scanned: {first,middle,last}|null, manual: typing the name, scanFail, scanStart,
-//   lessons, today, lessonsP, choice: { lessonId?, name, via }, studentId, saved }
+// { step: 'scan'|'who'|'back'|'front'|'done', stream, imageCapture, camError, blob, previewUrl, busy, error,
+//   scanned: {first,middle,last}|null, backBlob: whole-back photo the barcode was read from (or null),
+//   manual: typing the name, scanFail, scanStart, lessons, today, lessonsP,
+//   choice: { lessonId?, name, via }, studentId, saved }
 let cap = null;
 let adminView = null; // { q, students, busy, error, photos: { [id]: objectUrl }, miss: {...}, sched: {...} }
 
@@ -52,7 +56,10 @@ export function leavePermits(next) {
 
 function stopCamera() {
   cap?.stream?.getTracks().forEach((t) => t.stop());
-  if (cap) cap.stream = null;
+  if (cap) {
+    cap.stream = null;
+    cap.imageCapture = null;
+  }
   if (scanCanvas) {
     scanCanvas.width = 0;
     scanCanvas.height = 0;
@@ -64,6 +71,7 @@ function dropShot() {
   if (cap) {
     cap.previewUrl = '';
     cap.blob = null;
+    cap.backBlob = null;
   }
 }
 
@@ -122,28 +130,62 @@ function decoder() {
 
 const READ_OPTIONS = { formats: ['PDF417'], textMode: 'Plain', tryHarder: true, tryRotate: true, tryInvert: false, tryDownscale: true, maxNumberOfSymbols: 1 };
 
-// One camera frame into a reused canvas (up to 1920 px on the long side, enough for the barcode's thin bars).
+// A camera frame or still into a reused canvas at full resolution (up to 4096 px on the long side): with the
+// whole card in view the barcode's bars are only a pixel or two wide at 1080p, so nothing is scaled down
+// before decoding (the reader tries smaller sizes itself, for close-ups).
+const DECODE_MAX = 4096;
 let scanCanvas = null;
-function grabFrame(video) {
+function grabFrame(source, w = source.videoWidth, h = source.videoHeight) {
   scanCanvas ||= document.createElement('canvas');
-  const scale = Math.min(1, 1920 / Math.max(video.videoWidth, video.videoHeight));
-  scanCanvas.width = Math.round(video.videoWidth * scale);
-  scanCanvas.height = Math.round(video.videoHeight * scale);
-  scanCanvas.getContext('2d', { willReadFrequently: true }).drawImage(video, 0, 0, scanCanvas.width, scanCanvas.height);
+  const scale = Math.min(1, DECODE_MAX / Math.max(w, h));
+  scanCanvas.width = Math.round(w * scale);
+  scanCanvas.height = Math.round(h * scale);
+  scanCanvas.getContext('2d', { willReadFrequently: true }).drawImage(source, 0, 0, scanCanvas.width, scanCanvas.height);
   return scanCanvas;
 }
 
-// The names read from the barcode in that frame, or null. The decoded text holds the whole card (address,
-// date of birth, licence number); it lives only inside this function and only the names leave it.
+// The barcode runs most of the card's width. If it covers at most this share of the picture along its long
+// side, the whole card fits in the picture, so the picture can be the back photo. Bigger = a close-up.
+const WHOLE_CARD = 0.72;
+
+// { names, whole } read from the barcode in that picture, or null. The decoded text holds the whole card
+// (address, date of birth, licence number); it lives only inside this function and only the names leave it.
 async function namesIn(zx, canvas) {
   try {
     const image = canvas.getContext('2d', { willReadFrequently: true }).getImageData(0, 0, canvas.width, canvas.height);
     const results = await zx.readBarcodes(image, READ_OPTIONS);
     const hit = results.find((r) => r.isValid && r.text);
-    return hit ? parseAamvaNames(hit.text) : null;
+    const names = hit ? parseAamvaNames(hit.text) : null;
+    if (!names) return null;
+    const p = hit.position;
+    const xs = p ? [p.topLeft.x, p.topRight.x, p.bottomLeft.x, p.bottomRight.x] : [];
+    const ys = p ? [p.topLeft.y, p.topRight.y, p.bottomLeft.y, p.bottomRight.y] : [];
+    const bw = p ? Math.max(...xs) - Math.min(...xs) : canvas.width;
+    const bh = p ? Math.max(...ys) - Math.min(...ys) : canvas.height;
+    const share = bw >= bh ? bw / canvas.width : bh / canvas.height;
+    return { names, whole: share <= WHOLE_CARD };
   } catch {
     return null;
   }
+}
+
+// The best picture the phone can give right now: a full-sensor still where the browser has ImageCapture
+// (Android Chrome), else the current video frame (already the highest resolution the camera offered).
+// The still's own file (with its metadata) is only drawn from here, never sent or kept.
+async function takeStill(c, video) {
+  const track = c.stream?.getVideoTracks()[0];
+  if (track && typeof ImageCapture === 'function') {
+    try {
+      c.imageCapture ||= new ImageCapture(track);
+      const file = await Promise.race([c.imageCapture.takePhoto(), sleep(5000).then(() => null)]);
+      if (file) {
+        const bmp = await createImageBitmap(file);
+        if (bmp.width && bmp.height) return { source: bmp, w: bmp.width, h: bmp.height, done: () => bmp.close() };
+        bmp.close();
+      }
+    } catch { /* the video frame below */ }
+  }
+  return { source: video, w: video.videoWidth, h: video.videoHeight, done() {} };
 }
 
 // A canvas (or the video) to the photo that is sent: long side at most 1600 px, JPEG, no metadata.
@@ -161,7 +203,7 @@ async function photoFrom(source, w, h) {
 }
 
 function startPermit() {
-  cap = { step: 'back', lessons: null, today: '', scanned: null };
+  cap = { step: 'scan', lessons: null, today: '', scanned: null };
   const c = cap;
   // The instructor's own lessons this week, for matching the name; without them (no schedule, no signal)
   // the name is typed.
@@ -177,11 +219,13 @@ function startPermit() {
   openCamera(c);
 }
 
-const STEP_LABEL = { back: 'Back', front: 'Front' };
+const STEPS = ['scan', 'back', 'front'];
+const STEP_LABEL = { scan: 'Barcode', back: 'Whole back', front: 'Front' };
 function stepLine(side) {
-  const n = side === 'back' ? 1 : 2;
-  return `<div class="pm-steps"><span><b>${STEP_LABEL[side]}</b> · ${n} of 2</span>
-      <span class="pm-bars" aria-hidden="true"><i class="${n === 1 ? 'on' : 'done'}"></i><i class="${n === 2 ? 'on' : ''}"></i></span></div>`;
+  const n = STEPS.indexOf(side) + 1;
+  const bars = STEPS.map((_, i) => `<i class="${i + 1 === n ? 'on' : i + 1 < n ? 'done' : ''}"></i>`).join('');
+  return `<div class="pm-steps"><span><b>${STEP_LABEL[side]}</b> · ${n} of 3</span>
+      <span class="pm-bars" aria-hidden="true">${bars}</span></div>`;
 }
 
 // 'Today 7:30 am' / 'Wed 7:30 am'
@@ -197,7 +241,7 @@ export function renderPermit() {
   if (!cap) startPermit();
   const title = cap.step === 'done' ? 'Permit sent' : cap.step === 'who' ? 'Which student?' : 'Permit photos';
   let body = '';
-  const camera = (cap.step === 'back' || cap.step === 'front') && !cap.camError;
+  const camera = STEPS.includes(cap.step) && !cap.camError;
   if (cap.camError) {
     body = `<section class="card">
         <p class="error-line">${esc(cap.camError)}</p>
@@ -224,15 +268,13 @@ export function renderPermit() {
 function cameraStep() {
   const { esc } = deps;
   const side = cap.step;
-  const reading = side === 'back' && !cap.manual;
+  const reading = side === 'scan';
   if (cap.previewUrl) {
-    const next = side === 'front'
-      ? `<button class="btn btn-white" data-action="pm-send"${cap.busy ? ' disabled' : ''}>${cap.busy ? 'Sending…' : 'Send front'}</button>`
-      : `<button class="btn btn-white" data-action="pm-next">${cap.manual ? 'Next' : 'Type name'}</button>`;
+    const next = `<button class="btn btn-white" data-action="pm-send"${cap.busy ? ' disabled' : ''}>${cap.busy ? 'Sending…' : `Send ${side}`}</button>`;
     return `<section class="pm-shot">
         ${stepLine(side)}
         <div class="pm-frame"><img class="pm-preview" src="${esc(cap.previewUrl)}" alt="The ${side} of the permit, as taken"></div>
-        <p class="hint">${side === 'back' && !cap.manual ? 'Retake it with the barcode sharp and out of the glare, or type the name.' : 'Can you read every line? If not, retake it.'}</p>
+        <p class="hint">${side === 'back' ? 'Is the whole back in the picture, every line readable? If not, retake it.' : 'Can you read every line? If not, retake it.'}</p>
         ${cap.error ? `<p class="error-line">${esc(cap.error)}</p>` : ''}
         <div class="two pm-actions">
           <button class="btn btn-outline" data-action="pm-retake"${cap.busy ? ' disabled' : ''}>Retake</button>
@@ -244,26 +286,27 @@ function cameraStep() {
   let over = '';
   if (reading && cap.scanFail) {
     over = `<div class="pm-scan-fail" role="alert">
-        <p><b>Couldn't read barcode</b>${cap.noReader ? "The barcode reader didn't load." : 'Tilt the permit out of the glare and hold it steady.'}</p>
+        <p><b>Couldn't read barcode</b>${cap.noReader ? "The barcode reader didn't load." : 'Hold the barcode closer, out of the glare, and keep it steady.'}</p>
         <div class="pm-ov-btns"><button class="pm-ov-btn" data-action="pm-rescan">Try again</button>
           <button class="pm-ov-btn pm-ov-main" data-action="pm-type">Type name</button></div>
       </div>`;
   } else if (reading && cap.stream) {
     over = '<div class="pm-scan" role="status"><i aria-hidden="true"></i>Reading barcode…</div>';
   }
-  // "Back saved · name" shows once, over the front's camera, then fades (styles.css .pm-saved).
+  // "Got the name · name" (over the whole-back camera) or "Back saved · name" (over the front's) shows once,
+  // then fades (styles.css .pm-saved).
   const saved = cap.saved ? `<div class="pm-saved" role="status">${CHECK}<span>${esc(cap.saved)}</span></div>` : '';
   cap.saved = '';
   const hint = !cap.stream ? 'Opening the camera…'
     : side === 'front' ? 'Now the front: fill the picture with it, flat and in good light.'
-      : cap.manual ? 'Take a photo of the back, then type the name.'
-        : 'Back of the permit in view, barcode sharp, no glare.';
+      : side === 'back' ? `<strong>${cap.manual ? 'Now photograph' : 'Got the name. Now step back and photograph'} the whole back of the card.</strong>`
+        : 'Hold the barcode on the back up to the camera. Close up is fine, no glare.';
   return `<section class="pm-shot">
       ${stepLine(side)}
       <div class="pm-frame"><video id="pm-video" class="pm-video" autoplay playsinline muted></video>${over}${saved}</div>
       <p class="hint">${hint}</p>
       ${cap.error ? `<p class="error-line">${esc(cap.error)}</p>` : ''}
-      <div class="pm-controls"><button class="pm-shutter" data-action="pm-snap" aria-label="Take ${side} photo"${cap.busy || !cap.stream ? ' disabled' : ''}><span></span></button></div>
+      <div class="pm-controls"><button class="pm-shutter" data-action="pm-snap" aria-label="${side === 'scan' ? 'Read the barcode from a photo' : `Take ${side} photo`}"${cap.busy || !cap.stream ? ' disabled' : ''}><span></span></button></div>
     </section>`;
 }
 
@@ -275,7 +318,7 @@ function whoStep() {
     return `<section class="card pm-who">
         <p class="pm-who-read">${CHECK}<span>Barcode read</span></p>
         <p class="pm-who-name">${esc(cap.auto.student)}</p>
-        <p class="hint">${esc(lessonWhen(cap.auto))} · sending the back…</p>
+        <p class="hint">${esc(lessonWhen(cap.auto))} · ${cap.backBlob ? 'sending the back…' : 'one moment…'}</p>
       </section>`;
   }
   if (cap.busy && !cap.choice) return '<section class="card pm-who"><p class="hint">Matching the name to your lessons…</p></section>';
@@ -299,7 +342,7 @@ function whoStep() {
         <input id="pm-name" type="text" autocomplete="off" autocapitalize="words" spellcheck="false" maxlength="80" value="${esc(cap.typed ?? scannedName)}"></label>
       ${cap.error ? `<p class="error-line">${esc(cap.error)}</p>` : ''}
       <div class="two">
-        <button class="btn btn-outline" data-action="pm-back-again"${off}>Retake back</button>
+        <button class="btn btn-outline" data-action="pm-back-again"${off}>${cap.scanned ? 'Scan again' : 'Scan barcode'}</button>
         <button class="btn btn-primary" data-action="pm-use-name"${off}>${cap.busy ? 'Sending…' : 'Use this name'}</button>
       </div>
       <p class="hint">The name goes only to the office's permit record. Photos go straight to the office, never saved on this phone or sent to an AI.</p>
@@ -314,8 +357,10 @@ async function openCamera(c = cap) {
   }
   let stream;
   try {
+    // As sharp as the camera goes (4032x3024 / 3840x2160 on most phones; the browser picks the nearest it has):
+    // the barcode has to be readable with the whole card in view.
     stream = await navigator.mediaDevices.getUserMedia({
-      audio: false, video: { facingMode: { ideal: 'environment' }, width: { ideal: 1920 }, height: { ideal: 1080 } },
+      audio: false, video: { facingMode: { ideal: 'environment' }, width: { ideal: 4096 }, height: { ideal: 3072 } },
     });
   } catch (err) {
     c.camError = err?.name === 'NotAllowedError' ? 'The camera is blocked. Allow the camera for this app in your phone settings, then try again.' : "Couldn't open the camera. Try again.";
@@ -326,13 +371,21 @@ async function openCamera(c = cap) {
     return;
   }
   c.stream = stream;
-  // Keep refocusing where the phone allows it (Android Chrome); iPhones do this on their own.
+  // Where the browser tells (Android Chrome): ask for its largest size if it gave less, and keep refocusing.
+  // iPhones focus on their own.
+  const [track] = stream.getVideoTracks();
   try {
-    const [track] = stream.getVideoTracks();
+    const caps = track?.getCapabilities?.() || {};
+    const now = track.getSettings?.() || {};
+    if (caps.width?.max > (now.width || 0) && caps.height?.max) {
+      await track.applyConstraints({ width: { ideal: caps.width.max }, height: { ideal: caps.height.max } });
+    }
+  } catch { /* fine as it is */ }
+  try {
     if (track?.getCapabilities?.().focusMode?.includes('continuous')) await track.applyConstraints({ advanced: [{ focusMode: 'continuous' }] });
   } catch { /* fine without */ }
   rerenderPermit(c);
-  if (c.step === 'back') scanLoop(c);
+  if (c.step === 'scan') scanLoop(c);
 }
 
 // Reads frames while the back is in view, until a barcode with a name is read or the step changes.
@@ -350,16 +403,18 @@ async function scanLoop(c) {
     return rerenderPermit(c);
   }
   c.noReader = false;
-  const live = () => cap === c && c.step === 'back' && !c.manual && !c.previewUrl && !c.busy && c.stream;
+  const live = () => cap === c && c.step === 'scan' && !c.busy && c.stream;
   while (live()) {
     const video = document.querySelector('#pm-video');
     if (video?.videoWidth) {
       c.scanStart ||= Date.now();
-      const names = await namesIn(zx, grabFrame(video));
+      const read = await namesIn(zx, grabFrame(video));
       if (!live()) break;
-      if (names) {
+      if (read) {
         c.scanning = false;
-        return gotBarcode(c, names, await photoFrom(scanCanvas, scanCanvas.width, scanCanvas.height));
+        // A close-up frame is never kept. One that holds the whole card is the back photo (no step 2).
+        const blob = read.whole ? await photoFrom(scanCanvas, scanCanvas.width, scanCanvas.height) : null;
+        return gotBarcode(c, read.names, blob);
       }
       if (!c.scanFail && Date.now() - c.scanStart > SCAN_MS) {
         c.scanFail = true;
@@ -371,14 +426,10 @@ async function scanLoop(c) {
   c.scanning = false;
 }
 
-// The back is taken (the frame the barcode was read from) and the name is known: match it.
-async function gotBarcode(c, names, blob) {
+// The name is read: match it. backBlob = the whole-back photo it was read from, or null (step 2 follows).
+async function gotBarcode(c, names, backBlob) {
   if (cap !== c) return;
-  if (!blob) {
-    c.error = "Couldn't take the photo. Try again.";
-    return rerenderPermit(c);
-  }
-  c.blob = blob;
+  c.backBlob = backBlob || null;
   c.scanned = names;
   c.typed = undefined;
   c.scanFail = false;
@@ -397,8 +448,8 @@ async function gotBarcode(c, names, blob) {
   rerenderPermit(c);
 }
 
-// Shutter. On the back (while reading), the still is checked for the barcode too; if it can't be read,
-// the photo is shown with Retake / Type name.
+// Shutter: a full-resolution still. While scanning, it's read for the barcode (a whole-card picture that
+// reads becomes the back photo too); on the whole-back and front steps it's the photo, shown to check.
 async function snap() {
   const c = cap;
   const video = document.querySelector('#pm-video');
@@ -408,35 +459,44 @@ async function snap() {
   }
   c.busy = true;
   c.error = '';
-  let blob;
-  if (c.step === 'back' && !c.manual) {
-    const frame = grabFrame(video);
-    const zx = await decoder().catch(() => null);
-    const names = zx ? await namesIn(zx, frame) : null;
-    blob = await photoFrom(frame, frame.width, frame.height);
-    c.busy = false;
-    if (names && blob) return gotBarcode(c, names, blob);
-    if (blob) c.error = "Couldn't read barcode in that photo.";
-  } else {
-    blob = await photoFrom(video, video.videoWidth, video.videoHeight);
-    c.busy = false;
+  // No re-render here: it would swap the video element out from under the still.
+  document.querySelector('.pm-shutter')?.setAttribute('disabled', '');
+  const shot = await takeStill(c, video);
+  let blob = null;
+  try {
+    if (c.step === 'scan') {
+      const zx = await decoder().catch(() => null);
+      const read = zx ? await namesIn(zx, grabFrame(shot.source, shot.w, shot.h)) : null;
+      if (read) {
+        if (read.whole) blob = await photoFrom(shot.source, shot.w, shot.h);
+        c.busy = false;
+        return gotBarcode(c, read.names, blob);
+      }
+      c.busy = false;
+      if (cap !== c) return;
+      c.error = "Couldn't read the barcode in that photo. Hold it closer, or tap Type name.";
+      rerenderPermit(c);
+      return scanLoop(c);
+    }
+    blob = await photoFrom(shot.source, shot.w, shot.h);
+  } finally {
+    shot.done();
   }
+  c.busy = false;
   if (cap !== c) return;
   if (!blob) {
     c.error = "Couldn't take the photo. Try again.";
-    rerenderPermit(c);
-    if (c.step === 'back' && !c.manual) scanLoop(c);
-    return;
+    return rerenderPermit(c);
   }
   c.blob = blob;
   c.previewUrl = URL.createObjectURL(blob);
   rerenderPermit(c);
 }
 
-// The record is made for the chosen student (by lesson, or the typed name) and the back is sent.
+// The record is made for the chosen student (by lesson, or the typed name). If the barcode came from a
+// whole-back photo, that back is sent now and the front is next; otherwise step 2, the whole back.
 // If sending fails, the back stays in memory on this screen so they can tap again (never saved).
 async function choose(c, choice) {
-  if (!c.blob) return backAgain(c);
   if (c.studentId && (c.choice?.lessonId !== choice.lessonId || c.choice?.name !== choice.name)) c.studentId = '';
   c.choice = choice;
   c.busy = true;
@@ -447,10 +507,15 @@ async function choose(c, choice) {
       const body = choice.lessonId ? { lessonId: choice.lessonId, via: choice.via } : { name: choice.name, via: choice.via };
       c.studentId = (await call('/permits/student', { body })).studentId;
     }
-    await call(`/permits/upload?student=${c.studentId}&side=back`, { bytes: await c.blob.arrayBuffer(), seconds: 60 });
-    dropShot();
-    c.step = 'front';
-    c.saved = `Back saved · ${choice.name}`;
+    if (c.backBlob) {
+      await call(`/permits/upload?student=${c.studentId}&side=back`, { bytes: await c.backBlob.arrayBuffer(), seconds: 60 });
+      dropShot();
+      c.step = 'front';
+      c.saved = `Back saved · ${choice.name}`;
+    } else {
+      c.step = 'back';
+      c.saved = `Got the name · ${choice.name}`;
+    }
   } catch (err) {
     c.error = err.message;
   }
@@ -480,7 +545,7 @@ function pick(el) {
 // Back to the back's camera, reading the barcode again.
 function backAgain(c = cap) {
   dropShot();
-  Object.assign(c, { step: 'back', manual: false, scanFail: false, scanned: null, typed: undefined, choice: null, auto: null, error: '', busy: false });
+  Object.assign(c, { step: 'scan', manual: false, scanFail: false, scanned: null, typed: undefined, choice: null, auto: null, error: '', busy: false });
   rerenderPermit(c);
   if (c.stream) scanLoop(c);
   else openCamera(c);
@@ -508,19 +573,25 @@ async function stripMeta(blob) {
   return blob;
 }
 
-// The front, last: the record was made when the back went (choose).
+// The whole back (step 2), then the front: the record was made when the student was chosen (choose).
 async function send() {
   const c = cap;
-  if (c.busy || !c.blob || !c.studentId) return;
+  const side = c.step;
+  if (c.busy || !c.blob || !c.studentId || (side !== 'back' && side !== 'front')) return;
   c.busy = true;
   c.error = '';
   renderPermit();
   try {
     const bytes = await c.blob.arrayBuffer();
-    await call(`/permits/upload?student=${c.studentId}&side=front`, { bytes, seconds: 60 });
+    await call(`/permits/upload?student=${c.studentId}&side=${side}`, { bytes, seconds: 60 });
     dropShot();
-    stopCamera();
-    Object.assign(c, { step: 'done', studentId: '', choice: null, scanned: null, typed: undefined, options: null });
+    if (side === 'back') {
+      c.step = 'front';
+      c.saved = `Back saved · ${c.choice?.name || ''}`;
+    } else {
+      stopCamera();
+      Object.assign(c, { step: 'done', studentId: '', choice: null, scanned: null, typed: undefined, options: null });
+    }
   } catch (err) {
     // A failed photo isn't kept for later: it's dropped now, and they take it again.
     dropShot();
@@ -821,24 +892,17 @@ export const permitActions = {
   'pm-retake': () => {
     dropShot();
     cap.error = '';
-    cap.scanFail = false;
     renderPermit();
-    if (cap.step === 'back' && !cap.manual) scanLoop(cap);
   },
   'pm-send': () => send(),
-  // Barcode not read: try again, or take the back as a plain photo and type the name.
+  // Barcode not read: try again, or type the name (then the whole-back photo).
   'pm-rescan': () => {
     Object.assign(cap, { scanFail: false, scanStart: Date.now(), error: '' });
     renderPermit();
     scanLoop(cap);
   },
   'pm-type': () => {
-    Object.assign(cap, { manual: true, scanFail: false, error: '' });
-    renderPermit();
-  },
-  'pm-next': () => {
-    if (cap.previewUrl) URL.revokeObjectURL(cap.previewUrl);
-    Object.assign(cap, { previewUrl: '', manual: true, step: 'who', scanned: null, error: '' });
+    Object.assign(cap, { manual: true, step: 'who', scanned: null, backBlob: null, scanFail: false, error: '' });
     renderPermit();
   },
   'pm-pick': (el) => pick(el),
