@@ -1,22 +1,34 @@
 // Permit photos (plans/permit-photos.md, Part 2, piece 2a).
 //
-// Instructors (#/permit): type the student's name, then photograph the front and the back of the permit
-// with the in-app camera. Each photo is drawn to a canvas (1600 px on the long side, JPEG quality 0.8),
-// which carries no location or camera details, and is sent at once as bytes to the school server. Nothing
-// is written to this phone (no camera roll, no IndexedDB, no offline queue) and nothing goes to an AI.
-// The name is never shown back: instructors see no student names and can't list or view permits.
+// Instructors (#/permit, v3.24.0): the camera opens at once on the BACK of the permit. While it's in view
+// the app reads the AAMVA PDF417 barcode on the phone (zxing-wasm, self-hosted in vendor/zxing-wasm, no
+// cloud), keeps only the first, middle and last name (permit-match.js; the rest of the barcode is dropped
+// on the spot, never stored or sent) and matches it to the instructor's own lessons today and the next 7
+// days (GET /permits/my-lessons). One clear match: the back is sent for that student straight away. Several
+// or none: a quick pick of that day's students, or the name typed (prefilled from the barcode). No read
+// after a few seconds: "Couldn't read barcode" with Try again or Type name. Then the front photo.
+// Each photo is drawn to a canvas (1600 px on the long side, JPEG quality 0.8), which carries no location
+// or camera details, and is sent at once as bytes to the school server. Nothing is written to this phone
+// (no camera roll, no IndexedDB, no offline queue) and nothing goes to an AI. Instructors can't list or
+// view permits; the only names they see are their own students for the lesson in hand.
 //
 // Admins (#/permits): search by name; photos come from the server only for a signed-in admin, are shown
 // from memory, and are dropped when the screen closes. The server logs every search and view.
+import { parseAamvaNames, displayName, matchStudents } from './permit-match.js';
 
 let deps = null; // { app, header, backLink, esc, toast, go, api, session, isAdmin }
 const LONG_SIDE = 1600;
 const QUALITY = 0.8;
 const MAX_BYTES = 1.5 * 1024 * 1024;
+const SCAN_MS = 6000; // no barcode read this long after the camera starts: say so, offer Try again / Type name
+const SCAN_GAP_MS = 200; // pause between decode attempts
 const CHECK = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7.5" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/></svg>';
 
 // In memory only, for the one permit being taken.
-let cap = null; // { step: 'name'|'front'|'back'|'done', name, studentId, stream, blob, previewUrl, busy, error }
+// { step: 'back'|'who'|'front'|'done', stream, camError, blob, previewUrl, busy, error,
+//   scanned: {first,middle,last}|null, manual: typing the name, scanFail, scanStart,
+//   lessons, today, lessonsP, choice: { lessonId?, name, via }, studentId, saved }
+let cap = null;
 let adminView = null; // { q, students, busy, error, photos: { [id]: objectUrl }, miss: {...}, sched: {...} }
 
 export function setupPermits(d) {
@@ -41,6 +53,10 @@ export function leavePermits(next) {
 function stopCamera() {
   cap?.stream?.getTracks().forEach((t) => t.stop());
   if (cap) cap.stream = null;
+  if (scanCanvas) {
+    scanCanvas.width = 0;
+    scanCanvas.height = 0;
+  }
 }
 
 function dropShot() {
@@ -84,111 +100,391 @@ async function call(path, { body, bytes, seconds = 45 } = {}) {
 
 // ---------- instructors: take the permit ----------
 
-export function renderPermit() {
-  const { app, header, backLink, esc } = deps;
-  if (!deps.session()) return deps.go('/sign-in', true);
-  cap ||= { step: 'name', name: '' };
-  const title = cap.step === 'done' ? 'Permit sent' : 'Permit photos'; // the step line says front or back
-  let body = '';
-  if (cap.step === 'name') {
-    body = `<section class="card">
-        <p>Take the front and back of the student's instruction permit, once per student.</p>
-        <label class="field"><span class="label">Student's full name</span>
-          <input id="pm-name" type="text" autocomplete="off" autocapitalize="words" spellcheck="false" maxlength="80" value="${esc(cap.name)}"></label>
-        <p class="hint">The name goes only to the office's permit record. The photos are sent straight to the office and never saved on this phone or sent to an AI.</p>
-        ${cap.error ? `<p class="error-line">${esc(cap.error)}</p>` : ''}
-        <button class="btn btn-primary btn-block" data-action="pm-start">Open camera</button>
-      </section>`;
-  } else if (cap.step === 'front' || cap.step === 'back') {
-    const side = cap.step;
-    const n = side === 'front' ? 1 : 2;
-    const steps = `<div class="pm-steps"><span><b>${side === 'front' ? 'Front' : 'Back'}</b> · ${n} of 2</span>
-        <span class="pm-bars" aria-hidden="true"><i class="${n === 1 ? 'on' : 'done'}"></i><i class="${n === 2 ? 'on' : ''}"></i></span></div>`;
-    // "Front saved" shows once, over the back's camera, then fades (styles.css .pm-saved).
-    const saved = cap.saved && !cap.previewUrl ? `<div class="pm-saved" role="status">${CHECK}Front saved</div>` : '';
-    cap.saved = '';
-    body = cap.previewUrl
-      ? `<section class="pm-shot">
-          ${steps}
-          <div class="pm-frame"><img class="pm-preview" src="${esc(cap.previewUrl)}" alt="The ${side} of the permit, as taken"></div>
-          <p class="hint">Can you read every line? If not, retake it.</p>
-          ${cap.error ? `<p class="error-line">${esc(cap.error)}</p>` : ''}
-          <div class="two pm-actions">
-            <button class="btn btn-outline" data-action="pm-retake"${cap.busy ? ' disabled' : ''}>Retake</button>
-            <button class="btn btn-white" data-action="pm-send"${cap.busy ? ' disabled' : ''}>${cap.busy ? 'Sending…' : `Send ${side}`}</button>
-          </div>
-        </section>`
-      : `<section class="pm-shot">
-          ${steps}
-          <div class="pm-frame"><video id="pm-video" class="pm-video" autoplay playsinline muted></video>
-            <div class="pm-guide" aria-hidden="true"><i></i><i></i><i></i><i></i></div>${saved}</div>
-          <p class="hint">Line the ${side} up inside the corners, flat and in good light.</p>
-          ${cap.error ? `<p class="error-line">${esc(cap.error)}</p>` : ''}
-          <div class="pm-controls"><button class="pm-shutter" data-action="pm-snap" aria-label="Take ${side} photo"><span></span></button></div>
-        </section>`;
-  } else {
-    body = `<section class="card pm-sent">
-        <div class="pm-sent-mark">${CHECK}</div>
-        <p class="ok-line">Front and back sent to the office. Nothing was kept on this phone.</p>
-        <button class="btn btn-white btn-block" data-action="pm-done">Done</button>
-      </section>`;
-  }
-  // The camera and preview steps fill exactly one screen (styles.css .pm-cam), so the button is never below the fold.
-  const fit = cap.step === 'front' || cap.step === 'back' ? ' pm-cam' : '';
-  app.innerHTML = `${header({ left: backLink('/', 'Lesson'), title })}<main class="view permit${fit}">${body}</main>`;
-  const video = app.querySelector('#pm-video');
-  if (video && cap.stream) video.srcObject = cap.stream;
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const rerenderPermit = (c) => {
+  if (cap === c && deps.isPermitScreen()) renderPermit();
+};
+
+// The barcode reader (zxing-wasm, ~1 MB of WebAssembly) loads the first time the camera opens, from this
+// site only. Its .wasm is pointed at our own copy: the library would otherwise fetch it from a CDN.
+let zxing = null;
+function decoder() {
+  zxing ||= import('./vendor/zxing-wasm/reader/index.js').then(async (m) => {
+    const wasm = new URL('./vendor/zxing-wasm/zxing_reader.wasm', import.meta.url).href;
+    await m.prepareZXingModule({ overrides: { locateFile: (path, prefix) => (path.endsWith('.wasm') ? wasm : prefix + path) }, fireImmediately: true });
+    return m;
+  }).catch((err) => {
+    zxing = null; // try again next time
+    throw err;
+  });
+  return zxing;
 }
 
-async function openCamera() {
-  const name = (document.querySelector('#pm-name')?.value || '').replace(/\s+/g, ' ').trim();
-  cap.name = name;
-  if (name.length < 2) {
-    cap.error = "Type the student's full name first.";
-    return renderPermit();
-  }
-  if (!navigator.mediaDevices?.getUserMedia) {
-    cap.error = "This phone's browser can't open the camera from the app.";
-    return renderPermit();
-  }
+const READ_OPTIONS = { formats: ['PDF417'], textMode: 'Plain', tryHarder: true, tryRotate: true, tryInvert: false, tryDownscale: true, maxNumberOfSymbols: 1 };
+
+// One camera frame into a reused canvas (up to 1920 px on the long side, enough for the barcode's thin bars).
+let scanCanvas = null;
+function grabFrame(video) {
+  scanCanvas ||= document.createElement('canvas');
+  const scale = Math.min(1, 1920 / Math.max(video.videoWidth, video.videoHeight));
+  scanCanvas.width = Math.round(video.videoWidth * scale);
+  scanCanvas.height = Math.round(video.videoHeight * scale);
+  scanCanvas.getContext('2d', { willReadFrequently: true }).drawImage(video, 0, 0, scanCanvas.width, scanCanvas.height);
+  return scanCanvas;
+}
+
+// The names read from the barcode in that frame, or null. The decoded text holds the whole card (address,
+// date of birth, licence number); it lives only inside this function and only the names leave it.
+async function namesIn(zx, canvas) {
   try {
-    cap.stream = await navigator.mediaDevices.getUserMedia({
-      audio: false, video: { facingMode: { ideal: 'environment' }, width: { ideal: 1920 }, height: { ideal: 1080 } },
-    });
-  } catch (err) {
-    cap.error = err?.name === 'NotAllowedError' ? 'The camera is blocked. Allow the camera for this app in your phone settings, then try again.' : "Couldn't open the camera. Try again.";
-    return renderPermit();
+    const image = canvas.getContext('2d', { willReadFrequently: true }).getImageData(0, 0, canvas.width, canvas.height);
+    const results = await zx.readBarcodes(image, READ_OPTIONS);
+    const hit = results.find((r) => r.isValid && r.text);
+    return hit ? parseAamvaNames(hit.text) : null;
+  } catch {
+    return null;
   }
-  cap.error = '';
-  cap.step = 'front';
-  renderPermit();
 }
 
-// One frame to a canvas, scaled so the long side is at most 1600 px, then JPEG. A canvas has no Exif,
-// so no location or camera details. The canvas is emptied straight after.
-async function snap() {
-  const video = document.querySelector('#pm-video');
-  if (!video?.videoWidth) {
-    cap.error = 'The camera is still starting. Try again in a second.';
-    return renderPermit();
-  }
-  const scale = Math.min(1, LONG_SIDE / Math.max(video.videoWidth, video.videoHeight));
+// A canvas (or the video) to the photo that is sent: long side at most 1600 px, JPEG, no metadata.
+async function photoFrom(source, w, h) {
+  const scale = Math.min(1, LONG_SIDE / Math.max(w, h));
   const canvas = document.createElement('canvas');
-  canvas.width = Math.round(video.videoWidth * scale);
-  canvas.height = Math.round(video.videoHeight * scale);
-  canvas.getContext('2d').drawImage(video, 0, 0, canvas.width, canvas.height);
+  canvas.width = Math.round(w * scale);
+  canvas.height = Math.round(h * scale);
+  canvas.getContext('2d').drawImage(source, 0, 0, canvas.width, canvas.height);
   let blob = await new Promise((r) => canvas.toBlob(r, 'image/jpeg', QUALITY));
   if (blob && blob.size > MAX_BYTES) blob = await new Promise((r) => canvas.toBlob(r, 'image/jpeg', 0.6));
   canvas.width = 0;
   canvas.height = 0;
+  return blob ? stripMeta(blob) : null;
+}
+
+function startPermit() {
+  cap = { step: 'back', lessons: null, today: '', scanned: null };
+  const c = cap;
+  // The instructor's own lessons this week, for matching the name; without them (no schedule, no signal)
+  // the name is typed.
+  c.lessonsP = call('/permits/my-lessons', { seconds: 15 })
+    .then((r) => {
+      c.lessons = r.lessons || [];
+      c.today = r.today || '';
+    })
+    .catch(() => {
+      c.lessons = [];
+    });
+  decoder().catch(() => {});
+  openCamera(c);
+}
+
+const STEP_LABEL = { back: 'Back', front: 'Front' };
+function stepLine(side) {
+  const n = side === 'back' ? 1 : 2;
+  return `<div class="pm-steps"><span><b>${STEP_LABEL[side]}</b> · ${n} of 2</span>
+      <span class="pm-bars" aria-hidden="true"><i class="${n === 1 ? 'on' : 'done'}"></i><i class="${n === 2 ? 'on' : ''}"></i></span></div>`;
+}
+
+// 'Today 7:30 am' / 'Wed 7:30 am'
+function lessonWhen(c) {
+  if (c.day === cap.today) return `Today ${niceTime(c.start)}`;
+  const [y, m, d] = c.day.split('-').map(Number);
+  return `${new Date(y, m - 1, d).toLocaleDateString(undefined, { weekday: 'short' })} ${niceTime(c.start)}`;
+}
+
+export function renderPermit() {
+  const { app, header, backLink, esc } = deps;
+  if (!deps.session()) return deps.go('/sign-in', true);
+  if (!cap) startPermit();
+  const title = cap.step === 'done' ? 'Permit sent' : cap.step === 'who' ? 'Which student?' : 'Permit photos';
+  let body = '';
+  const camera = (cap.step === 'back' || cap.step === 'front') && !cap.camError;
+  if (cap.camError) {
+    body = `<section class="card">
+        <p class="error-line">${esc(cap.camError)}</p>
+        <button class="btn btn-primary btn-block" data-action="pm-start">Try again</button>
+      </section>`;
+  } else if (camera) {
+    body = cameraStep();
+  } else if (cap.step === 'who') {
+    body = whoStep();
+  } else {
+    body = `<section class="card pm-sent">
+        <div class="pm-sent-mark">${CHECK}</div>
+        <p class="ok-line">Back and front sent to the office. Nothing was kept on this phone.</p>
+        <div class="two"><button class="btn btn-outline" data-action="pm-again">Next permit</button>
+          <button class="btn btn-white" data-action="pm-done">Done</button></div>
+      </section>`;
+  }
+  // The camera and preview steps fill exactly one screen (styles.css .pm-cam), so the button is never below the fold.
+  app.innerHTML = `${header({ left: backLink('/', 'Lesson'), title })}<main class="view permit${camera ? ' pm-cam' : ''}">${body}</main>`;
+  const video = app.querySelector('#pm-video');
+  if (video && cap.stream) video.srcObject = cap.stream;
+}
+
+function cameraStep() {
+  const { esc } = deps;
+  const side = cap.step;
+  const reading = side === 'back' && !cap.manual;
+  if (cap.previewUrl) {
+    const next = side === 'front'
+      ? `<button class="btn btn-white" data-action="pm-send"${cap.busy ? ' disabled' : ''}>${cap.busy ? 'Sending…' : 'Send front'}</button>`
+      : `<button class="btn btn-white" data-action="pm-next">${cap.manual ? 'Next' : 'Type name'}</button>`;
+    return `<section class="pm-shot">
+        ${stepLine(side)}
+        <div class="pm-frame"><img class="pm-preview" src="${esc(cap.previewUrl)}" alt="The ${side} of the permit, as taken"></div>
+        <p class="hint">${side === 'back' && !cap.manual ? 'Retake it with the barcode sharp and out of the glare, or type the name.' : 'Can you read every line? If not, retake it.'}</p>
+        ${cap.error ? `<p class="error-line">${esc(cap.error)}</p>` : ''}
+        <div class="two pm-actions">
+          <button class="btn btn-outline" data-action="pm-retake"${cap.busy ? ' disabled' : ''}>Retake</button>
+          ${next}
+        </div>
+      </section>`;
+  }
+  // Over the camera: "Reading barcode…", or after SCAN_MS "Couldn't read barcode" with Try again / Type name.
+  let over = '';
+  if (reading && cap.scanFail) {
+    over = `<div class="pm-scan-fail" role="alert">
+        <p><b>Couldn't read barcode</b>${cap.noReader ? "The barcode reader didn't load." : 'Tilt the permit out of the glare and hold it steady.'}</p>
+        <div class="pm-ov-btns"><button class="pm-ov-btn" data-action="pm-rescan">Try again</button>
+          <button class="pm-ov-btn pm-ov-main" data-action="pm-type">Type name</button></div>
+      </div>`;
+  } else if (reading && cap.stream) {
+    over = '<div class="pm-scan" role="status"><i aria-hidden="true"></i>Reading barcode…</div>';
+  }
+  // "Back saved · name" shows once, over the front's camera, then fades (styles.css .pm-saved).
+  const saved = cap.saved ? `<div class="pm-saved" role="status">${CHECK}<span>${esc(cap.saved)}</span></div>` : '';
+  cap.saved = '';
+  const hint = !cap.stream ? 'Opening the camera…'
+    : side === 'front' ? 'Now the front: line it up inside the corners, flat and in good light.'
+      : cap.manual ? 'Take a photo of the back, then type the name.'
+        : 'Back of the permit inside the corners, barcode sharp, no glare.';
+  return `<section class="pm-shot">
+      ${stepLine(side)}
+      <div class="pm-frame"><video id="pm-video" class="pm-video" autoplay playsinline muted></video>
+        <div class="pm-guide" aria-hidden="true"><i></i><i></i><i></i><i></i></div>${over}${saved}</div>
+      <p class="hint">${hint}</p>
+      ${cap.error ? `<p class="error-line">${esc(cap.error)}</p>` : ''}
+      <div class="pm-controls"><button class="pm-shutter" data-action="pm-snap" aria-label="Take ${side} photo"${cap.busy || !cap.stream ? ' disabled' : ''}><span></span></button></div>
+    </section>`;
+}
+
+// Who the back belongs to: matches to the barcode first, then that day's students (or the week's), then a
+// name box prefilled from the barcode. Only the instructor's own students are listed.
+function whoStep() {
+  const { esc } = deps;
+  if (cap.auto) {
+    return `<section class="card pm-who">
+        <p class="pm-who-read">${CHECK}<span>Barcode read</span></p>
+        <p class="pm-who-name">${esc(cap.auto.student)}</p>
+        <p class="hint">${esc(lessonWhen(cap.auto))} · sending the back…</p>
+      </section>`;
+  }
+  if (cap.busy && !cap.choice) return '<section class="card pm-who"><p class="hint">Matching the name to your lessons…</p></section>';
+  const scannedName = cap.scanned ? displayName(cap.scanned) : '';
+  const r = matchStudents(cap.scanned, cap.lessons || [], cap.today);
+  const seen = new Set();
+  const options = [...r.matches.map((c) => ({ ...c, best: true })), ...r.pick].filter((c) => !seen.has(c.lessonId) && seen.add(c.lessonId)).slice(0, 6);
+  cap.options = options;
+  const lead = cap.scanned
+    ? `Barcode says <strong>${esc(scannedName)}</strong>. ${r.matches.length > 1 ? 'More than one of your students fits: pick one.' : r.matches.length ? 'Is this them?' : 'No one by that name in your lessons this week.'}`
+    : options.length ? 'Pick the student, or type their name.' : "Type the student's full name.";
+  const off = cap.busy ? ' disabled' : '';
+  const list = options.length
+    ? `<div class="pm-pick">${options.map((c, i) => `<button class="pm-pick-btn${c.best ? ' best' : ''}" data-action="pm-pick" data-i="${i}"${off}>
+          <span class="pm-pick-name">${esc(c.student)}</span><span class="pm-pick-when">${esc(lessonWhen(c))}</span></button>`).join('')}</div>`
+    : '';
+  return `<section class="card pm-who">
+      <p class="pm-who-lead">${lead}</p>
+      ${list}
+      <label class="field"><span class="label">${options.length ? 'Someone else' : "Student's full name"}</span>
+        <input id="pm-name" type="text" autocomplete="off" autocapitalize="words" spellcheck="false" maxlength="80" value="${esc(cap.typed ?? scannedName)}"></label>
+      ${cap.error ? `<p class="error-line">${esc(cap.error)}</p>` : ''}
+      <div class="two">
+        <button class="btn btn-outline" data-action="pm-back-again"${off}>Retake back</button>
+        <button class="btn btn-primary" data-action="pm-use-name"${off}>${cap.busy ? 'Sending…' : 'Use this name'}</button>
+      </div>
+      <p class="hint">The name goes only to the office's permit record. Photos go straight to the office, never saved on this phone or sent to an AI.</p>
+    </section>`;
+}
+
+async function openCamera(c = cap) {
+  c.camError = '';
+  if (!navigator.mediaDevices?.getUserMedia) {
+    c.camError = "This phone's browser can't open the camera from the app.";
+    return rerenderPermit(c);
+  }
+  let stream;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({
+      audio: false, video: { facingMode: { ideal: 'environment' }, width: { ideal: 1920 }, height: { ideal: 1080 } },
+    });
+  } catch (err) {
+    c.camError = err?.name === 'NotAllowedError' ? 'The camera is blocked. Allow the camera for this app in your phone settings, then try again.' : "Couldn't open the camera. Try again.";
+    return rerenderPermit(c);
+  }
+  if (cap !== c) {
+    stream.getTracks().forEach((t) => t.stop()); // they left while it was opening
+    return;
+  }
+  c.stream = stream;
+  // Keep refocusing where the phone allows it (Android Chrome); iPhones do this on their own.
+  try {
+    const [track] = stream.getVideoTracks();
+    if (track?.getCapabilities?.().focusMode?.includes('continuous')) await track.applyConstraints({ advanced: [{ focusMode: 'continuous' }] });
+  } catch { /* fine without */ }
+  rerenderPermit(c);
+  if (c.step === 'back') scanLoop(c);
+}
+
+// Reads frames while the back is in view, until a barcode with a name is read or the step changes.
+async function scanLoop(c) {
+  if (c.scanning) return;
+  c.scanning = true;
+  c.scanStart = 0;
+  let zx;
+  try {
+    zx = await decoder();
+  } catch {
+    c.scanning = false;
+    c.scanFail = true;
+    c.noReader = true;
+    return rerenderPermit(c);
+  }
+  c.noReader = false;
+  const live = () => cap === c && c.step === 'back' && !c.manual && !c.previewUrl && !c.busy && c.stream;
+  while (live()) {
+    const video = document.querySelector('#pm-video');
+    if (video?.videoWidth) {
+      c.scanStart ||= Date.now();
+      const names = await namesIn(zx, grabFrame(video));
+      if (!live()) break;
+      if (names) {
+        c.scanning = false;
+        return gotBarcode(c, names, await photoFrom(scanCanvas, scanCanvas.width, scanCanvas.height));
+      }
+      if (!c.scanFail && Date.now() - c.scanStart > SCAN_MS) {
+        c.scanFail = true;
+        rerenderPermit(c);
+      }
+    }
+    await sleep(SCAN_GAP_MS);
+  }
+  c.scanning = false;
+}
+
+// The back is taken (the frame the barcode was read from) and the name is known: match it.
+async function gotBarcode(c, names, blob) {
+  if (cap !== c) return;
   if (!blob) {
-    cap.error = "Couldn't take the photo. Try again.";
+    c.error = "Couldn't take the photo. Try again.";
+    return rerenderPermit(c);
+  }
+  c.blob = blob;
+  c.scanned = names;
+  c.typed = undefined;
+  c.scanFail = false;
+  c.error = '';
+  c.step = 'who';
+  c.busy = true;
+  rerenderPermit(c);
+  await Promise.race([c.lessonsP, sleep(6000)]);
+  if (cap !== c) return;
+  c.busy = false;
+  const { confident } = matchStudents(names, c.lessons || [], c.today);
+  if (confident) {
+    c.auto = confident;
+    return choose(c, { lessonId: confident.lessonId, name: confident.student, via: 'barcode' });
+  }
+  rerenderPermit(c);
+}
+
+// Shutter. On the back (while reading), the still is checked for the barcode too; if it can't be read,
+// the photo is shown with Retake / Type name.
+async function snap() {
+  const c = cap;
+  const video = document.querySelector('#pm-video');
+  if (!video?.videoWidth) {
+    c.error = 'The camera is still starting. Try again in a second.';
     return renderPermit();
   }
-  cap.blob = await stripMeta(blob);
-  cap.previewUrl = URL.createObjectURL(blob);
-  cap.error = '';
-  renderPermit();
+  c.busy = true;
+  c.error = '';
+  let blob;
+  if (c.step === 'back' && !c.manual) {
+    const frame = grabFrame(video);
+    const zx = await decoder().catch(() => null);
+    const names = zx ? await namesIn(zx, frame) : null;
+    blob = await photoFrom(frame, frame.width, frame.height);
+    c.busy = false;
+    if (names && blob) return gotBarcode(c, names, blob);
+    if (blob) c.error = "Couldn't read barcode in that photo.";
+  } else {
+    blob = await photoFrom(video, video.videoWidth, video.videoHeight);
+    c.busy = false;
+  }
+  if (cap !== c) return;
+  if (!blob) {
+    c.error = "Couldn't take the photo. Try again.";
+    rerenderPermit(c);
+    if (c.step === 'back' && !c.manual) scanLoop(c);
+    return;
+  }
+  c.blob = blob;
+  c.previewUrl = URL.createObjectURL(blob);
+  rerenderPermit(c);
+}
+
+// The record is made for the chosen student (by lesson, or the typed name) and the back is sent.
+// If sending fails, the back stays in memory on this screen so they can tap again (never saved).
+async function choose(c, choice) {
+  if (!c.blob) return backAgain(c);
+  if (c.studentId && (c.choice?.lessonId !== choice.lessonId || c.choice?.name !== choice.name)) c.studentId = '';
+  c.choice = choice;
+  c.busy = true;
+  c.error = '';
+  rerenderPermit(c);
+  try {
+    if (!c.studentId) {
+      const body = choice.lessonId ? { lessonId: choice.lessonId, via: choice.via } : { name: choice.name, via: choice.via };
+      c.studentId = (await call('/permits/student', { body })).studentId;
+    }
+    await call(`/permits/upload?student=${c.studentId}&side=back`, { bytes: await c.blob.arrayBuffer(), seconds: 60 });
+    dropShot();
+    c.step = 'front';
+    c.saved = `Back saved · ${choice.name}`;
+  } catch (err) {
+    c.error = err.message;
+  }
+  c.auto = null;
+  c.busy = false;
+  rerenderPermit(c);
+}
+
+function useName() {
+  const c = cap;
+  const name = (document.querySelector('#pm-name')?.value || '').replace(/\s+/g, ' ').trim();
+  c.typed = name;
+  if (name.length < 2) {
+    c.error = "Type the student's full name first.";
+    return rerenderPermit(c);
+  }
+  choose(c, { name, via: 'typed' });
+}
+
+function pick(el) {
+  const c = cap;
+  const o = c.options?.[Number(el.dataset.i)];
+  if (!o || c.busy) return;
+  choose(c, { lessonId: o.lessonId, name: o.student, via: o.best ? 'barcode' : 'picked' });
+}
+
+// Back to the back's camera, reading the barcode again.
+function backAgain(c = cap) {
+  dropShot();
+  Object.assign(c, { step: 'back', manual: false, scanFail: false, scanned: null, typed: undefined, choice: null, auto: null, error: '', busy: false });
+  rerenderPermit(c);
+  if (c.stream) scanLoop(c);
+  else openCamera(c);
 }
 
 // iPhone Safari's canvas JPEGs carry a small Exif block of their own (no location, but the server used to
@@ -213,33 +509,26 @@ async function stripMeta(blob) {
   return blob;
 }
 
+// The front, last: the record was made when the back went (choose).
 async function send() {
-  if (cap.busy || !cap.blob) return;
-  cap.busy = true;
-  cap.error = '';
+  const c = cap;
+  if (c.busy || !c.blob || !c.studentId) return;
+  c.busy = true;
+  c.error = '';
   renderPermit();
   try {
-    // The record starts with the first photo, so a camera that never opens leaves no empty record.
-    if (!cap.studentId) cap.studentId = (await call('/permits/student', { body: { name: cap.name } })).studentId;
-    const bytes = await cap.blob.arrayBuffer();
-    await call(`/permits/upload?student=${cap.studentId}&side=${cap.step}`, { bytes, seconds: 60 });
+    const bytes = await c.blob.arrayBuffer();
+    await call(`/permits/upload?student=${c.studentId}&side=front`, { bytes, seconds: 60 });
     dropShot();
-    if (cap.step === 'front') {
-      cap.step = 'back';
-      cap.saved = 'front';
-    } else {
-      stopCamera();
-      cap.name = '';
-      cap.studentId = '';
-      cap.step = 'done';
-    }
+    stopCamera();
+    Object.assign(c, { step: 'done', studentId: '', choice: null, scanned: null, typed: undefined, options: null });
   } catch (err) {
     // A failed photo isn't kept for later: it's dropped now, and they take it again.
     dropShot();
-    cap.error = err.message;
+    c.error = err.message;
   }
-  if (cap) cap.busy = false;
-  if (cap && deps.isPermitScreen()) renderPermit();
+  c.busy = false;
+  rerenderPermit(c);
 }
 
 // ---------- admins: find and view ----------
@@ -533,9 +822,33 @@ export const permitActions = {
   'pm-retake': () => {
     dropShot();
     cap.error = '';
+    cap.scanFail = false;
     renderPermit();
+    if (cap.step === 'back' && !cap.manual) scanLoop(cap);
   },
   'pm-send': () => send(),
+  // Barcode not read: try again, or take the back as a plain photo and type the name.
+  'pm-rescan': () => {
+    Object.assign(cap, { scanFail: false, scanStart: Date.now(), error: '' });
+    renderPermit();
+    scanLoop(cap);
+  },
+  'pm-type': () => {
+    Object.assign(cap, { manual: true, scanFail: false, error: '' });
+    renderPermit();
+  },
+  'pm-next': () => {
+    if (cap.previewUrl) URL.revokeObjectURL(cap.previewUrl);
+    Object.assign(cap, { previewUrl: '', manual: true, step: 'who', scanned: null, error: '' });
+    renderPermit();
+  },
+  'pm-pick': (el) => pick(el),
+  'pm-use-name': () => useName(),
+  'pm-back-again': () => backAgain(),
+  'pm-again': () => {
+    leavePermits('');
+    renderPermit(); // starts the next permit: camera straight on
+  },
   'pm-done': () => {
     leavePermits('');
     deps.go('/');
@@ -558,7 +871,7 @@ export function permitKeydown(e) {
   if (e.key !== 'Enter') return false;
   if (e.target.id === 'pm-q') searchPermits();
   else if (e.target.id === 'pm-missq') loadMissing();
-  else if (e.target.id === 'pm-name') openCamera();
+  else if (e.target.id === 'pm-name') useName();
   else return false;
   e.preventDefault();
   return true;

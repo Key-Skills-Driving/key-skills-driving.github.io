@@ -376,6 +376,31 @@ test('a student drops off once both sides are on file; one side only keeps them 
   assert.equal(w.students.some((s) => s.student === 'Emma Wilson'), false, 'gone from later days too');
 });
 
+test("barcode matching: an instructor gets only their own week's lessons and can attach a record to one", async () => {
+  const mine = await api('/permits/my-lessons', { auth: pat });
+  assert.equal(mine.http, 200, mine.error);
+  assert.equal(mine.today, '2026-12-07');
+  const all = sql("SELECT id, day, start, student FROM lessons WHERE account_id = (SELECT id FROM accounts WHERE username = 'pat.r') ORDER BY day, start");
+  assert.ok(all.length > 0);
+  assert.deepEqual(mine.lessons, all, "exactly Pat's lessons, nothing else (no instructor, no permit status)");
+  assert.deepEqual(Object.keys(mine.lessons[0]).sort(), ['day', 'id', 'start', 'student']);
+  const samLessons = (await api('/permits/my-lessons', { auth: sam })).lessons;
+  assert.ok(samLessons.every((l) => !all.some((p) => p.id === l.id)), "Sam never sees Pat's students");
+  assert.deepEqual((await api('/permits/my-lessons', { auth: admin })).lessons, []);
+  assert.equal((await api('/permits/my-lessons', { auth: ownerPhone })).http, 401);
+  assert.equal((await api('/permits/my-lessons')).http, 401);
+  // Attaching to a lesson takes the schedule's spelling, whatever was typed.
+  const l = mine.lessons[0];
+  const r = await api('/permits/student', { body: { lessonId: l.id, name: 'ignored', via: 'barcode' }, auth: pat });
+  assert.equal(r.http, 200, r.error);
+  assert.equal(sql(`SELECT name FROM students WHERE id = '${r.studentId}'`)[0].name, l.student);
+  assert.equal(sql(`SELECT details FROM access_log WHERE action = 'permit-student' AND target = '${r.studentId}'`)[0].details, 'barcode, lesson');
+  // Someone else's lesson, or a made-up id, is refused.
+  assert.equal((await api('/permits/student', { body: { lessonId: l.id, via: 'barcode' }, auth: sam })).http, 404);
+  assert.equal((await api('/permits/student', { body: { lessonId: 'nope' }, auth: pat })).http, 404);
+  sql(`DELETE FROM students WHERE id = '${r.studentId}'`); // leave the later tests' counts as they were
+});
+
 test('admins record course completion; delete_on is completion + 3 years', async () => {
   const s = (await api('/admin/permits?q=emma', { auth: admin })).students[0];
   assert.equal(s.completed, '');

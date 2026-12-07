@@ -36,16 +36,45 @@ export function requireStaff(who) {
 
 // Starts one student's permit record. Always a new row: whether that name is already on file is never
 // told to an instructor. Returns only the random id, used for the two uploads.
+// With `lessonId` (the app matched the name read off the permit's barcode, or the instructor picked from
+// their own lessons), the record takes the schedule's spelling of the name, so the morning check finds it.
+// `via` says how the name was got ('barcode' | 'picked' | 'typed'); it goes to access_log only.
 export async function startStudent(env, who, input, now) {
   requireAccount(who);
-  const name = text(input.name, 80, "student's name").replace(/\s+/g, ' ');
+  let name = '';
+  const lessonId = typeof input.lessonId === 'string' ? input.lessonId : '';
+  if (lessonId) {
+    const { from, to } = weekDays(now);
+    const lesson = await env.DB.prepare('SELECT student FROM lessons WHERE id = ? AND account_id = ? AND day >= ? AND day <= ?')
+      .bind(lessonId, who.account.id, from, to).first();
+    if (!lesson) throw new Refusal(404, "That lesson isn't on your schedule any more. Type the student's name instead.", 'no-lesson');
+    name = lesson.student.replace(/\s+/g, ' ').trim().slice(0, 80);
+  } else {
+    name = text(input.name, 80, "student's name").replace(/\s+/g, ' ');
+  }
   if (name.length < 2) throw new Refusal(400, "Type the student's full name.");
   await underDailyCap(env, who, now);
   const id = randomHex(16);
   await env.DB.prepare('INSERT INTO students (id, name, name_key, created_at, created_by) VALUES (?, ?, ?, ?, ?)')
     .bind(id, name, nameKey(name), now, who.account.id).run();
-  await log(env, now, who.account.id, 'permit-student', id);
+  const via = ['barcode', 'picked', 'typed'].includes(input.via) ? input.via : '';
+  await log(env, now, who.account.id, 'permit-student', id, [via, lessonId ? 'lesson' : ''].filter(Boolean).join(', '));
   return { studentId: id };
+}
+
+const azToday = (now, plus = 0) => new Date(now - 7 * 3600e3 + plus * 864e5).toISOString().slice(0, 10);
+const weekDays = (now) => ({ from: azToday(now), to: azToday(now, 7) });
+
+// The signed-in instructor's OWN lessons today and the next 7 days (from the imported schedule), so the
+// app can match the name read off a permit's barcode, or offer a quick pick of that day's students. Only
+// their own students, never anyone else's; whether a permit is already on file is not told. Logged.
+export async function myLessons(env, who, now) {
+  requireAccount(who);
+  const { from, to } = weekDays(now);
+  const { results } = await env.DB.prepare('SELECT id, day, start, student FROM lessons WHERE account_id = ? AND day >= ? AND day <= ? ORDER BY day, start LIMIT 200')
+    .bind(who.account.id, from, to).all();
+  await log(env, now, who.account.id, 'permit-my-lessons', '', `${results.length} lessons`);
+  return { today: from, lessons: results.map((l) => ({ id: l.id, day: l.day, start: l.start, student: l.student })) };
 }
 
 async function underDailyCap(env, who, now) {

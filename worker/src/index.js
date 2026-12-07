@@ -185,6 +185,7 @@ async function handle(request, env, ctx, now, office = null) {
 
   switch (route) {
     case 'POST /permits/student': return permits.startStudent(env, who, input, now);
+    case 'GET /permits/my-lessons': return permits.myLessons(env, who, now);
     case 'POST /permits/upload': return permits.upload(env, who, request, now);
     case 'POST /admin/permits/completed': return permits.setCompleted(env, who, input, now);
     // The lesson schedule (admin accounts only: it has students' names) and the morning check run by hand.

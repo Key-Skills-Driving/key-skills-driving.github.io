@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <!-- Only this site's own code may run. Data goes only to the AI services, the school server and the map tiles. -->
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob: https://tiles.openfreemap.org; connect-src 'self' https://generativelanguage.googleapis.com https://api.openai.com https://api.anthropic.com https://ksds-lessons.ksds-lessons-worker.workers.dev https://tiles.openfreemap.org; manifest-src 'self'; worker-src 'self'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' data: blob: https://tiles.openfreemap.org; connect-src 'self' https://generativelanguage.googleapis.com https://api.openai.com https://api.anthropic.com https://ksds-lessons.ksds-lessons-worker.workers.dev https://tiles.openfreemap.org; manifest-src 'self'; worker-src 'self'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <title>KS Glovebox</title>
   <meta name="description" content="The Key Skills Driving School instructor app: lesson breakdowns, the review card, practice routes and test routes.">
