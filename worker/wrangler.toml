@@ -26,3 +26,9 @@ crons = ["17 10 * * *"]
 binding = "DB"
 database_name = "ksds-lessons"
 database_id = "69020ed7-5dea-4458-a8fa-f8d7df09a95e"
+
+# Permit photos (front and back of students' instruction permits). Private: no public URL, no r2.dev
+# address; only this worker reads or writes it, and only signed-in accounts can reach it through here.
+[[r2_buckets]]
+binding = "PERMITS"
+bucket_name = "ksds-permits"

@@ -15,6 +15,7 @@ import { cleanGuide } from '../../docs/drive.js';
 import { Refusal, text, sha256 } from './util.js';
 import { notifyAdmins } from './push.js';
 import * as acc from './accounts.js';
+import * as permits from './permits.js';
 
 const APP_ORIGIN = 'https://key-skills-driving.github.io';
 const DEV_ORIGIN = 'http://localhost:5173';
@@ -69,7 +70,9 @@ function reply(body, status, headers) {
 async function handle(request, env, ctx, now) {
   const { pathname } = new URL(request.url);
   const route = `${request.method} ${pathname}`;
-  const input = request.method === 'POST' ? await readJson(request) : {};
+  // A permit photo arrives as raw JPEG bytes, read by permits.upload, not as JSON.
+  const isUpload = route === 'POST /permits/upload';
+  const input = request.method === 'POST' && !isUpload ? await readJson(request) : {};
 
   // Public: a student's link to one test route (the random id is the key), and signing in.
   if (request.method === 'GET' && pathname.startsWith('/shared/')) return sharedRoute(env, pathname.slice('/shared/'.length));
@@ -91,7 +94,13 @@ async function handle(request, env, ctx, now) {
   }
   const phone = who;
 
+  // Permit photos: signed-in accounts only. Instructors start a record and upload; only admins search and view.
+  if (route === 'GET /admin/permits') return permits.search(env, who, new URL(request.url), now);
+  if (request.method === 'GET' && pathname.startsWith('/admin/permits/photo/')) return permits.view(env, who, pathname.slice('/admin/permits/photo/'.length), now);
+
   switch (route) {
+    case 'POST /permits/student': return permits.startStudent(env, who, input, now);
+    case 'POST /permits/upload': return permits.upload(env, who, request, now);
     case 'GET /me': return who.kind === 'account' ? acc.accountMe(who) : me(phone, env);
     case 'POST /join': return join(phone, input, env, ctx);
     case 'POST /auth/password': requireAccount(who); return acc.changePassword(env, ctx, request, who, input, now);

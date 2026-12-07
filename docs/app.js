@@ -9,6 +9,9 @@ import { visibleItems, stampItems, pinDue, deviceLabel } from './accounts.js';
 import {
   setupRoutes, parseRoutesPath, renderRoutes, renderShared, leaveRoutes, routeActions, routesInput, exportRoutes, importRoutes, forgetRoutes,
 } from './routes.js';
+import {
+  setupPermits, parsePermitRoute, renderPermit, renderPermitsAdmin, leavePermits, permitActions, permitKeydown,
+} from './permits.js';
 
 // Bump together with CACHE in sw.js on every release.
 const VERSION = '3.19.1';
@@ -490,6 +493,7 @@ function parseRoute() {
     case 'modify': return { name: 'modify', id: null }; // the fresh breakdown on the first tab
     case 'phones': return { name: 'phones' };
     case 'accounts': return { name: 'accounts' };
+    case 'permit': case 'permits': return parsePermitRoute(p);
     case 'sign-in': return { name: 'sign-in' };
     default: return { name: 'write' };
   }
@@ -514,6 +518,8 @@ function render() {
   keepAwake('review', r.name === 'review');
   keepAwake('dictating', false); // re-rendering replaces the notes box, so it's no longer focused
   if (r.name !== 'routes' && r.name !== 'shared') leaveRoutes(); // frees the map; phones only allow a few at once
+  // Camera off, permit photo and typed name forgotten (or an admin's opened photos dropped) on leaving.
+  leavePermits(state.account?.needs ? '' : r.name);
   // Signed in but owing a password or PIN: nothing else shows (a student's route link has no sign-in).
   if (state.account?.needs && r.name !== 'shared') {
     leaveRoutes();
@@ -531,6 +537,8 @@ function render() {
     case 'settings': renderSettings(); break;
     case 'phones': renderPhones(); break;
     case 'accounts': renderAccounts(); break;
+    case 'permit': renderPermit(); break;
+    case 'permits': renderPermitsAdmin(); break;
     case 'sign-in': renderSignIn(); break;
     default: renderWrite();
   }
@@ -831,7 +839,7 @@ function renderWrite() {
     return;
   }
   app.innerHTML = `
-    ${header({ title: 'Lesson Breakdown', right: settingsLink })}
+    ${header({ title: 'Lesson Breakdown', left: state.account?.session ? `<a class="bar-btn" href="#/permit">Permit</a>` : '', right: settingsLink })}
     <main class="view with-tabs">
       ${installBanner()}
       ${accountBanner()}
@@ -1611,7 +1619,8 @@ function accountSection() {
       <a class="btn btn-primary btn-block" href="#/sign-in">Sign in</a>`;
   }
   return `<p class="ok-line">Signed in as <strong>${esc(a.name)}</strong> (${esc(a.username)}), ${esc(ROLE_LABEL[a.role] || a.role)}.</p>
-    ${a.role !== 'instructor' ? `<a class="btn btn-primary btn-block" href="#/accounts">Manage accounts</a>` : ''}
+    ${a.role !== 'instructor' ? `<a class="btn btn-primary btn-block" href="#/accounts">Manage accounts</a>
+      <a class="btn btn-block" href="#/permits">Permits</a>` : ''}
     <details class="sub-section fold"><summary><span>Change password</span></summary><div class="section-body">
       <label class="field"><span class="label">Current password</span><input id="pw-current" type="password" autocomplete="current-password" maxlength="200"></label>
       <label class="field"><span class="label">New password (10 or more characters)</span><input id="pw-new" type="password" autocomplete="new-password" maxlength="200"></label>
@@ -2528,6 +2537,7 @@ const actions = {
   },
   'save-review-settings': () => saveReviewSettings(),
   ...routeActions,
+  ...permitActions,
   backup: () => backup(),
   restore: () => $('#restore-file').click(),
   'wipe-app': () => wipeApp(),
@@ -2542,6 +2552,7 @@ document.addEventListener('click', (e) => {
 });
 
 document.addEventListener('keydown', (e) => {
+  if (permitKeydown(e)) return;
   if ((e.key === 'Enter' || e.key === ' ') && e.target.matches?.('.item[data-action]')) {
     e.preventDefault();
     copyItem(e.target);
@@ -2784,6 +2795,23 @@ async function start() {
   }
   setupRoutes({
     app, header, backLink, tabbar, esc, toast, copyText, school, db, go, platform, device: () => state.device, appUrl: APP_URL, keepAwake,
+  });
+  setupPermits({
+    app, header, backLink, esc, toast, go, api: SCHOOL_API,
+    session: () => state.account?.session || '',
+    isAdmin: () => !!state.account && ['admin', 'owner'].includes(state.account.role),
+    isPermitScreen: () => parseRoute().name === 'permit',
+    isPermitsScreen: () => parseRoute().name === 'permits',
+    // The same reactions as school(): back to sign-in, or to the PIN / password screen.
+    onAuthTrouble: async (err) => {
+      if (!state.account) return;
+      if (err.code === 'signed-out') await signedOut(err.message);
+      else {
+        state.account.needs = err.code.slice('needs-'.length);
+        saveAccount();
+        render();
+      }
+    },
   });
   addEventListener('hashchange', render);
   render();

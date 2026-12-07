@@ -107,3 +107,27 @@ CREATE TABLE IF NOT EXISTS access_log (
   details TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS access_log_at ON access_log (at);
+
+-- Permit photos (migration 0006): names seen by admins only; photos in private R2 ksds-permits.
+CREATE TABLE IF NOT EXISTS students (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  name_key TEXT NOT NULL,
+  course_start TEXT,
+  course_completed TEXT,
+  delete_on TEXT,
+  created_at INTEGER NOT NULL,
+  created_by TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS students_name ON students (name_key);
+CREATE TABLE IF NOT EXISTS permits (
+  id TEXT PRIMARY KEY,
+  student_id TEXT NOT NULL,
+  side TEXT NOT NULL,
+  r2_key TEXT NOT NULL UNIQUE,
+  bytes INTEGER NOT NULL,
+  uploaded_by TEXT NOT NULL,
+  uploaded_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS permits_student ON permits (student_id);
+CREATE INDEX IF NOT EXISTS permits_uploader ON permits (uploaded_by, uploaded_at);

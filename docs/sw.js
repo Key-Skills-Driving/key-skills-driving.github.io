@@ -11,6 +11,7 @@ const ASSETS = [
   'ai.js',
   'review.js',
   'routes.js',
+  'permits.js',
   'drive.js',
   'geo.js',
   'vendor/qrcode.js',
