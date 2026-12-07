@@ -1087,15 +1087,11 @@ async function copyResult() {
 }
 
 function toggleEditResult() {
-  const d = state.draft;
   state.editingResult = !state.editingResult;
   refreshWrite();
-  if (state.editingResult) {
-    $('#result-text')?.focus();
-    return;
-  }
-  // Finished fixing it by hand: their wording is a good sample of how they like it written.
-  if (d.aiText && d.result.trim() && d.result.trim() !== d.aiText.trim()) offerStyleExample(d.result, d.savedId || '');
+  if (state.editingResult) $('#result-text')?.focus();
+  // Finishing an edit just keeps it: no prompt to save it as a style example (Eli, 2026-12-07).
+  // Examples are added only from Settings > My style.
 }
 
 // ---------- my style: examples of the instructor's own writing ----------
@@ -1112,15 +1108,6 @@ function removeStyleExample(keep) {
   const s = state.settings.style;
   state.settings.style = normalizeStyle({ ...s, examples: s.examples.filter(keep) });
   saveSettings();
-}
-
-function offerStyleExample(text, itemId) {
-  const s = state.settings.style;
-  if (s.examples.some((e) => e.text === text.trim())) return;
-  const n = STYLE_LIMITS.examples;
-  if (!confirm(`Use this as an example of your writing style?\n\nThe app keeps your newest ${n} and uses them to make future breakdowns sound like you. You can change them in Settings.`)) return;
-  addStyleExample(text, itemId);
-  toast('Kept as a style example');
 }
 
 let resultTimer;
