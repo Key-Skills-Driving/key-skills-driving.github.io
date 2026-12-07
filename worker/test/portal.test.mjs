@@ -175,6 +175,10 @@ test('the portal pages: served with a strict CSP, /portal goes to /portal/, the 
   assert.equal(manifest.display, 'standalone');
   assert.equal((await fetch(`${BASE}/portal/icons/icon-512.png`)).status, 200);
   assert.equal((await fetch(`${BASE}/portal/portal.js`)).status, 200);
+  // Appearance: the theme script is a plain script in <head>, before the stylesheet, so there's no flash.
+  const html = await (await fetch(`${BASE}/portal/`)).text();
+  assert.ok(html.indexOf('<script src="theme.js">') > 0 && html.indexOf('<script src="theme.js">') < html.indexOf('portal.css'));
+  assert.equal((await fetch(`${BASE}/portal/theme.js`)).status, 200);
 });
 
 test('who gets in: signed-in staff only, same origin only, portal routes only', async () => {

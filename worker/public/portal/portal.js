@@ -418,6 +418,7 @@ async function settings() {
   const me = state.me;
   const a = me.account || {};
   const formats = await act(() => api('/admin/schedule/formats'));
+  const look = window.ksTheme?.get() || 'dark';
   body.innerHTML = `<div class="grid two">
     <div class="card"><h2>Signed in</h2><dl class="kv">
       <dt>Name</dt><dd>${esc(a.name)}</dd><dt>Username</dt><dd>${esc(a.username)}</dd><dt>Role</dt><dd>${esc(ROLE[a.role] || a.role)}</dd>
@@ -432,7 +433,14 @@ async function settings() {
       <div class="form-row"><button class="btn" data-check>Run today's check</button>
         <button class="btn" data-sample>Load sample schedule</button><button class="btn" data-clear>Clear sample schedule</button></div>
       <div class="muted small" data-out></div></div>
+    <div class="card"><h2>Appearance</h2>
+      <div class="seg" role="group" aria-label="Appearance">${['dark', 'light'].map((m) => `<button class="btn${look === m ? ' on' : ''}" data-theme="${m}" aria-pressed="${look === m}">${m === 'dark' ? 'Dark' : 'Light'}</button>`).join('')}</div>
+      <p class="muted small">Applies to this PC only. Dark is the default.</p></div>
   </div>`;
+  $$('[data-theme]', body).forEach((b) => b.addEventListener('click', () => {
+    const now = window.ksTheme?.set(b.dataset.theme) || 'dark';
+    $$('[data-theme]', body).forEach((x) => { x.classList.toggle('on', x.dataset.theme === now); x.setAttribute('aria-pressed', String(x.dataset.theme === now)); });
+  }));
   const out = $('[data-out]', body);
   $('[data-signout]', body).addEventListener('click', signOut);
   $('[data-install]', body).addEventListener('click', async () => {

@@ -14,7 +14,7 @@ import {
 } from './permits.js';
 
 // Bump together with CACHE in sw.js on every release.
-const VERSION = '3.21.0';
+const VERSION = '3.22.0';
 
 const AI_APPS = {
   chatgpt: { label: 'ChatGPT', url: 'https://chatgpt.com/' },
@@ -1592,10 +1592,18 @@ function renderSettings() {
     ${settingsSection('chatgpt', 'ChatGPT (costs a little)', chatgpt, st.apiKey ? 'On' : '', true)}
     ${settingsSection('claude', 'Claude (costs a little)', claude, st.claudeKey ? 'On' : '', true)}`;
 
+  // Dark is everyone's default; Light is kept on this phone only (theme.js, localStorage).
+  const look = window.ksTheme?.get() || 'dark';
+  const appearance = `<p class="fine">Applies to this phone only. Drive mode and the route maps stay dark.</p>
+        <div class="chips" role="group" aria-label="Appearance">
+          ${['dark', 'light'].map((m) => `<button type="button" class="chip${look === m ? ' on' : ''}" data-action="theme-pick" data-value="${m}" aria-pressed="${look === m}">${m === 'dark' ? 'Dark' : 'Light'}</button>`).join('')}
+        </div>`;
+
   app.innerHTML = `
     ${header({ left: backLink('/', 'Back'), title: 'Settings' })}
     <main class="view settings">
       ${settingsSection('account', 'Account', accountSection(), state.account ? '' : d.status === 'approved' ? 'Sign in' : '')}
+      ${settingsSection('appearance', 'Appearance', appearance, look === 'light' ? 'Light' : '')}
       ${settingsSection('invite', 'Invite a coworker', invite)}
       ${settingsSection('style', 'My style', styleSection())}
       ${settingsSection('review', 'Review card', review)}
@@ -2505,6 +2513,10 @@ const actions = {
     $$('.chip', el.parentElement).forEach((c) => c.classList.toggle('on', c === el));
   },
   'reload-app': () => reloadApp(),
+  'theme-pick': (el) => {
+    window.ksTheme?.set(el.dataset.value);
+    renderSettings();
+  },
   'style-add-example': () => {
     saveStyleText();
     state.addingExample = true;

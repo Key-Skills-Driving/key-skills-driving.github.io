@@ -1,5 +1,12 @@
-/* One look only: Eli picked the dark palette for everyone, so it no longer follows the phone's Light/Dark setting. */
+/* Two looks: Dark (the default for everyone) and Light, picked per phone in Settings > Appearance (theme.js sets
+   data-theme="light" on <html> before the first paint). Neither follows the phone's own Light/Dark setting.
+   Drive mode (.dv) always keeps the dark palette: it sits on the dark map and is used in the car. */
 :root {
+  --radius: 16px;
+  --safe-top: env(safe-area-inset-top, 0px);
+  --safe-bottom: env(safe-area-inset-bottom, 0px);
+}
+:root, .dv {
   --bg: #0a0f1d;
   --surface: #141b2e;
   --surface-2: #1d2641;
@@ -12,17 +19,57 @@
   --header-ink: #ffffff;
   --brand: #f5b400;
   --brand-ink: #111a2e;
+  --brand-text: #f5b400; /* the yellow when it is text or an icon on the page */
   --gold: #f5b400;
   --gold-soft: #372c0b;
   --gold-ink: #ffd766;
   --good: #62d69c;
   --danger: #ff7a6b;
-  --radius: 16px;
   --shadow: none;
-  --safe-top: env(safe-area-inset-top, 0px);
-  --safe-bottom: env(safe-area-inset-bottom, 0px);
+  --btn-white: #fff;
+  --btn-white-ink: #14285f;
+  --start-dot: #fff;
+  --start-dot-ink: #0f1d45;
+  --shutter: #fff;
   color-scheme: dark;
 }
+.dv { color: var(--ink); }
+
+/* Light: white cards on a soft grey page, navy ink, the same Key Skills yellow on buttons and accents.
+   Yellow text would be unreadable on white, so text accents use a deep amber (--brand-text). */
+:root[data-theme="light"] {
+  --bg: #f2f4f8;
+  --surface: #ffffff;
+  --surface-2: #e8ecf3;
+  --ink: #111a2e;
+  --ink-2: #3a4560;
+  --ink-3: #5c667e;
+  --line: #cfd6e2;
+  --card-border: #dde2eb;
+  --header: #14285f;
+  --header-ink: #ffffff;
+  --brand: #f5b400;
+  --brand-ink: #111a2e;
+  --brand-text: #8a5f00;
+  --gold: #e0a400;
+  --gold-soft: #fff2c4;
+  --gold-ink: #6b4a00;
+  --good: #187a47;
+  --danger: #c0392b;
+  --shadow: 0 1px 2px rgba(17, 26, 46, 0.06), 0 1px 3px rgba(17, 26, 46, 0.08);
+  --btn-white: #14285f;
+  --btn-white-ink: #fff;
+  --start-dot: #14285f;
+  --start-dot-ink: #fff;
+  --shutter: #14285f;
+  color-scheme: light;
+}
+/* A yellow edge alone is faint on white: deepen it for focused fields in Light. */
+:root[data-theme="light"] input:focus,
+:root[data-theme="light"] textarea:focus { border-color: #c48f00; box-shadow: 0 0 0 3px rgba(245, 180, 0, 0.35); }
+/* The route maps stay dark in both looks, so their credits keep light text. */
+:root[data-theme="light"] .maplibregl-ctrl-attrib,
+:root[data-theme="light"] .maplibregl-ctrl-attrib a { color: #b4bcd1; }
 
 * { box-sizing: border-box; }
 html { -webkit-text-size-adjust: 100%; }
@@ -137,7 +184,7 @@ svg.star-ico { fill: var(--gold); stroke: none; }
   text-decoration: none;
 }
 .tab svg { width: 26px; height: 26px; }
-.tab.on { color: var(--brand); }
+.tab.on { color: var(--brand-text); }
 .tab.on svg { stroke-width: 2.4; }
 body.typing .tabbar { display: none; }
 
@@ -167,7 +214,7 @@ body.typing .tabbar { display: none; }
 .btn svg { width: 20px; height: 20px; }
 .btn-primary { background: var(--brand); color: var(--brand-ink); }
 .btn-outline { background: transparent; box-shadow: inset 0 0 0 1.5px var(--line); }
-.btn-white { background: #fff; color: #14285f; } /* New lesson: white with the school blue, so it stands out */
+.btn-white { background: var(--btn-white); color: var(--btn-white-ink); } /* New lesson: white with the school blue so it stands out (school blue with white in Light) */
 .btn-danger { margin-top: 28px; background: transparent; color: var(--danger); }
 .btn-danger:disabled { color: var(--ink-3); opacity: 0.55; }
 .check.wipe-check { align-items: flex-start; margin-top: 18px; padding: 12px 14px; border-radius: 12px; background: var(--surface-2); font-size: 15px; line-height: 1.4; }
@@ -269,7 +316,7 @@ mark { padding: 0 1px; border-radius: 3px; background: var(--gold-soft); color: 
   height: 44px;
   border-radius: 12px;
   background: var(--surface-2);
-  color: var(--brand);
+  color: var(--brand-text);
 }
 .glyph { width: 22px; height: 22px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; vertical-align: -5px; }
 .install-steps .fine .glyph { width: 18px; height: 18px; color: var(--ink-2); }
@@ -386,7 +433,7 @@ mark { padding: 0 1px; border-radius: 3px; background: var(--gold-soft); color: 
   transform: translate(-50%, -50%) scale(0.4);
   animation: demoTap var(--cycle) infinite;
 }
-.demo-caption { position: relative; width: 100%; height: 22px; text-align: center; font-size: 14px; font-weight: 700; color: var(--brand); }
+.demo-caption { position: relative; width: 100%; height: 22px; text-align: center; font-size: 14px; font-weight: 700; color: var(--brand-text); }
 .demo-caption span { position: absolute; inset: 0; opacity: 0; animation: demoCap var(--cycle) infinite; }
 .demo-caption span:nth-child(2) { animation-name: demoCap2; }
 .demo-caption span:nth-child(3) { animation-name: demoCap3; }
@@ -854,10 +901,10 @@ textarea.big { min-height: 170px; }
   font-weight: 600;
 }
 .ptr svg { width: 18px; height: 18px; transition: transform 0.2s; }
-.ptr.ready .ptr-pill { border-color: var(--brand); color: var(--brand); }
+.ptr.ready .ptr-pill { border-color: var(--brand); color: var(--brand-text); }
 .ptr.ready svg { transform: rotate(180deg); }
 .ptr .spinner { width: 16px; height: 16px; border-width: 2px; }
-.version .link-btn { padding: 2px 4px; color: var(--brand); font-size: inherit; }
+.version .link-btn { padding: 2px 4px; color: var(--brand-text); font-size: inherit; }
 
 /* ---------- routes ---------- */
 
@@ -923,7 +970,7 @@ textarea.big { min-height: 170px; }
   font-weight: 800;
   line-height: 1;
 }
-.rt-pin-start { background: #fff; color: var(--header); }
+.rt-pin-start { background: #fff; color: #0f1d45; } /* on the dark map in both looks */
 
 .rt-summary { margin: 14px 2px 16px; }
 .rt-route-name { margin: 0 0 4px; color: var(--ink-2); font-weight: 700; }
@@ -958,7 +1005,7 @@ textarea.big { min-height: 170px; }
   font-weight: 800;
 }
 .rt-stops li.rt-back { color: var(--ink-2); counter-increment: none; }
-.rt-stops li.rt-back::before { content: "S"; background: #fff; color: var(--header); }
+.rt-stops li.rt-back::before { content: "S"; background: var(--start-dot); color: var(--start-dot-ink); }
 .list-title.rt-first { margin-top: 4px; }
 .rt-none { margin: 0 4px 6px; }
 .rt-problems { display: block; }
@@ -1089,7 +1136,7 @@ html.dv-open, html.dv-open body { overflow: hidden; }
   padding: 8px 16px 8px 12px;
   border-radius: 999px;
   background: rgba(15, 29, 69, 0.94);
-  color: var(--ink);
+  color: #edf0f7; /* over the camera picture in both looks */
   font-size: 15px;
   font-weight: 700;
   white-space: nowrap;
@@ -1110,7 +1157,7 @@ html.dv-open, html.dv-open body { overflow: hidden; }
 .pm-shot .error-line { margin: 6px 4px 0; text-align: center; }
 .pm-controls { display: grid; place-items: center; padding-top: 12px; }
 .pm-shutter { display: grid; place-items: center; width: 74px; height: 74px; padding: 0; border: 3px solid var(--gold); border-radius: 50%; background: transparent; cursor: pointer; -webkit-tap-highlight-color: transparent; }
-.pm-shutter span { width: 58px; height: 58px; border-radius: 50%; background: #fff; transition: transform 0.12s ease; }
+.pm-shutter span { width: 58px; height: 58px; border-radius: 50%; background: var(--shutter); transition: transform 0.12s ease; }
 .pm-shutter:active span { transform: scale(0.86); }
 .pm-shutter:focus-visible { outline: 2px solid var(--ink); outline-offset: 3px; }
 .pm-actions { padding-top: 12px; }
