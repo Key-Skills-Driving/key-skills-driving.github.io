@@ -21,7 +21,13 @@ export async function sendPush(env, targets, { title = 'KS Glovebox', body, url 
           .bind(Date.now(), actor, action, t.accountId, `${tag}: ${res.status}`).run();
       }
     } catch (err) {
-      console.error('push failed:', err?.message || err);
+      const msg = String(err?.message || err).slice(0, 300);
+      console.error('push failed:', msg);
+      // Write it down too, so a ping that never left (bad key, broken subscription) shows up in access_log.
+      try {
+        await env.DB.prepare('INSERT INTO access_log (at, actor, action, target, details) VALUES (?, ?, ?, ?, ?)')
+          .bind(Date.now(), actor, action, t.accountId || `${t.table}:${t.id}`, `${tag}: push failed: ${msg}`).run();
+      } catch { /* logging must never break the caller */ }
     }
   }));
   return sent;
