@@ -5,8 +5,9 @@
 //    Importing replaces the lessons on the days the file covers. Lessons are kept 14 days, then dropped.
 // 2. Each morning the cron (03:17 Arizona) runs dailyCheck: for today's lessons, any student without both a
 //    front and a back permit photo on file is written to permit_alerts, and the lesson's instructor gets
-//    one ping listing the lesson times (never names: pings show on lock screens). A lesson is pinged once
-//    a day however often the check runs. A student drops off as soon as both sides are on file.
+//    one ping listing the lesson times (never names: pings show on lock screens). The cron pings a lesson
+//    once, ever; an admin's Run today's check pings again every time it's pressed (not lessons the office
+//    resolved). A student drops off as soon as both sides are on file.
 // 3. Admins see the live missing list for today or the next 7 days (missingList), searchable by name.
 // Student names in here are admin-only, like the permit records: instructors never get a list.
 import { Refusal, sha256 } from './util.js';
@@ -136,18 +137,25 @@ export const formats = () => ({ formats: Object.values(ADAPTERS).map((a) => ({ i
 // ---------- the morning check ----------
 
 // `notify` is the hook above; tests and other callers may pass their own.
-export async function dailyCheck(env, now, { day = azDay(now), notify = notifyInstructor } = {}) {
+// The cron pings each lesson once, ever. `force` (an admin pressing Run today's check) pings every
+// instructor with a lesson still missing photos again, even if it was already flagged; lessons the office
+// resolved by hand are never pinged.
+export async function dailyCheck(env, now, { day = azDay(now), notify = notifyInstructor, force = false } = {}) {
   const lessons = (await env.DB.prepare('SELECT id, start, account_id, student FROM lessons WHERE day = ? ORDER BY start').bind(day).all()).results;
   const summary = { day, lessons: lessons.length, missing: 0, newAlerts: 0, instructorsPinged: 0, phonesReached: 0, unmatched: 0 };
+  if (force) Object.assign(summary, { repeat: true, lessonsPinged: 0, instructorsNoPings: 0 });
   if (!lessons.length) return summary;
   const onFile = await sidesOnFile(env);
-  const done = new Set((await env.DB.prepare('SELECT lesson_id FROM permit_alerts WHERE day = ?').bind(day).all()).results.map((r) => r.lesson_id));
+  const flagged = (await env.DB.prepare('SELECT lesson_id, resolved_at FROM permit_alerts WHERE day = ?').bind(day).all()).results;
+  const done = new Set(flagged.map((r) => r.lesson_id));
+  const resolved = new Set(flagged.filter((r) => r.resolved_at).map((r) => r.lesson_id));
   const missing = lessons.map((l) => ({ ...l, missing: missingSides(onFile, l.student) })).filter((l) => l.missing);
   summary.missing = missing.length;
   const fresh = missing.filter((l) => !done.has(l.id));
-  if (!fresh.length) return summary;
+  const toPing = force ? missing.filter((l) => !resolved.has(l.id)) : fresh;
+  if (!toPing.length) return summary;
   const byAccount = new Map();
-  for (const l of fresh) {
+  for (const l of toPing) {
     if (!l.account_id) { summary.unmatched += 1; continue; }
     if (!byAccount.has(l.account_id)) byAccount.set(l.account_id, []);
     byAccount.get(l.account_id).push(l);
@@ -163,20 +171,33 @@ export async function dailyCheck(env, now, { day = azDay(now), notify = notifyIn
     reached.set(accountId, n);
     summary.instructorsPinged += n > 0 ? 1 : 0;
     summary.phonesReached += n;
+    if (force) {
+      if (n > 0) summary.lessonsPinged += items.length;
+      else summary.instructorsNoPings += 1;
+    }
   }
   const rows = fresh.map((l) => ({ lesson_id: l.id, account_id: l.account_id, missing: l.missing, pinged: reached.get(l.account_id) || 0 }));
-  await env.DB.prepare(`INSERT OR IGNORE INTO permit_alerts (lesson_id, day, account_id, missing, pinged, checked_at)
-    SELECT json_extract(value, '$.lesson_id'), ?, json_extract(value, '$.account_id'), json_extract(value, '$.missing'), json_extract(value, '$.pinged'), ?
-    FROM json_each(?)`).bind(day, now, JSON.stringify(rows)).run();
+  if (rows.length) {
+    await env.DB.prepare(`INSERT OR IGNORE INTO permit_alerts (lesson_id, day, account_id, missing, pinged, checked_at)
+      SELECT json_extract(value, '$.lesson_id'), ?, json_extract(value, '$.account_id'), json_extract(value, '$.missing'), json_extract(value, '$.pinged'), ?
+      FROM json_each(?)`).bind(day, now, JSON.stringify(rows)).run();
+  }
   summary.newAlerts = rows.length;
+  // A repeat ping on an already-flagged lesson: keep the flag, note the phones it reached this time.
+  const repeats = toPing.filter((l) => done.has(l.id) && reached.get(l.account_id) > 0).map((l) => ({ id: l.id, n: reached.get(l.account_id) }));
+  if (repeats.length) {
+    await env.DB.prepare(`UPDATE permit_alerts SET pinged = MAX(pinged, (SELECT json_extract(j.value, '$.n') FROM json_each(?1) j WHERE json_extract(j.value, '$.id') = permit_alerts.lesson_id))
+      WHERE lesson_id IN (SELECT json_extract(value, '$.id') FROM json_each(?1))`).bind(JSON.stringify(repeats)).run();
+  }
   return summary;
 }
 
-// An admin running the same check by hand (Settings > Permits > Run today's check).
+// An admin running the same check by hand (Settings > Permits > Run today's check): pings every time.
 export async function runCheckNow(env, who, now) {
   requireStaff(who);
-  const summary = await dailyCheck(env, now);
-  await log(env, now, who.account.id, 'permit-check', summary.day, `${summary.missing} missing, ${summary.newAlerts} new`);
+  const summary = await dailyCheck(env, now, { force: true });
+  await log(env, now, who.account.id, 'permit-check', summary.day,
+    `${summary.missing} missing, ${summary.newAlerts} new, ${summary.instructorsPinged} instructors pinged, ${summary.phonesReached} phones (by hand)`);
   return summary;
 }
 

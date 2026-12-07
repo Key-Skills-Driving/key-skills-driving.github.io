@@ -349,7 +349,7 @@ function scheduleCard(s, d) {
   const options = s.formats.map((f) => `<option value="${esc(f.id)}"${f.id === s.format ? ' selected' : ''}>${esc(f.label)}</option>`).join('');
   return `<section class="card">
       <h2 class="card-title">Lesson schedule</h2>
-      <p class="hint">Import the schedule export from TDS. Each morning at 3:17 am the school server checks that day's lessons and pings each instructor whose students still need permit photos (lesson times only, no names).</p>
+      <p class="hint">Import the schedule export from TDS. Each morning at 3:17 am the school server checks that day's lessons and pings each instructor whose students still need permit photos (lesson times only, no names). Run today's check pings them again each time you press it.</p>
       <label class="field"><span class="label">Export format</span>
         <select id="pm-format">${options}</select></label>
       <label class="field"><span class="label">Export file</span>
@@ -440,10 +440,14 @@ async function runCheck() {
   rerender(v);
   try {
     const r = await call('/admin/schedule/check', { body: {} });
+    const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
     s.result = !r.lessons
       ? 'No lessons on the schedule for today.'
-      : `${r.lessons} lessons today, ${r.missing} with photos missing. ${r.newAlerts} new: ${r.instructorsPinged} instructor${r.instructorsPinged === 1 ? '' : 's'} pinged`
-        + `${r.unmatched ? `, ${r.unmatched} with no matching account` : ''}. Lessons already checked today aren't pinged again.`;
+      : `${plural(r.lessons, 'lesson')} today, ${r.missing} with photos missing. `
+        + `${plural(r.instructorsPinged, 'ping')} sent${r.phonesReached ? ` (${plural(r.phonesReached, 'phone')})` : ''}.`
+        + `${r.instructorsNoPings ? ` ${plural(r.instructorsNoPings, 'instructor')} with pings turned off.` : ''}`
+        + `${r.unmatched ? ` ${plural(r.unmatched, 'lesson')} with no matching account.` : ''}`
+        + ' Each press pings again.';
   } catch (err) {
     s.error = err.message;
   }

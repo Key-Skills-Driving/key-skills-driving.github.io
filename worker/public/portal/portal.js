@@ -177,11 +177,22 @@ function shell(active, title, sub = '', tools = '') {
   app.innerHTML = `<div class="shell">
     <aside class="side">
       <div class="brand"><img src="icons/icon-192.png" alt=""><div>KS Glovebox<small>Office portal</small></div></div>
-      <nav class="nav">${SECTIONS.map(([id, label, ico]) => `<a href="#/${id}" class="${id === active ? 'on' : ''}"><span class="ico">${ico}</span>${esc(label)}${id === 'day' && open ? `<span class="count" title="Open missing-photo flags">${open}</span>` : ''}</a>`).join('')}</nav>
+      <button class="menu-btn" type="button" aria-expanded="false" aria-controls="drawer" aria-label="Menu"><span class="bars" aria-hidden="true"></span><span class="menu-count"></span></button>
+      <div class="drawer" id="drawer">
+      <nav class="nav">${SECTIONS.map(([id, label, ico]) => `<a href="#/${id}" class="${id === active ? 'on' : ''}"${id === active ? ' aria-current="page"' : ''}><span class="ico">${ico}</span>${esc(label)}${id === 'day' && open ? `<span class="count" title="Open missing-photo flags">${open}</span>` : ''}</a>`).join('')}</nav>
       <div class="side-foot"><b>${esc(a.name || '')}</b>${esc(ROLE[a.role] || '')}${state.me?.accessEmail && state.me.accessEmail !== 'local' ? `<br>${esc(state.me.accessEmail)}` : ''}</div>
+      </div>
     </aside>
     <main class="main"><div class="top"><div><h1>${esc(title)}</h1>${sub ? `<div class="sub">${sub}</div>` : ''}</div><div class="grow"></div>${tools}</div><div id="body"><div class="empty">Loading…</div></div></main>
   </div>`;
+  // Phones: the sidebar is a top bar and the sections open from the menu button.
+  const shellEl = $('.shell', app);
+  const menu = $('.menu-btn', app);
+  const setMenu = (on) => { shellEl.classList.toggle('menu-open', on); menu.setAttribute('aria-expanded', String(on)); };
+  menu.addEventListener('click', () => setMenu(!shellEl.classList.contains('menu-open')));
+  $$('.nav a', app).forEach((x) => x.addEventListener('click', () => setMenu(false)));
+  shellEl.addEventListener('keydown', (e) => { if (e.key === 'Escape') setMenu(false); });
+  if (open) $('.menu-count', app).textContent = open;
   return $('#body');
 }
 
@@ -205,6 +216,8 @@ async function dashboard() {
   const dayLink = $('.nav a[href="#/day"]');
   dayLink?.querySelector('.count')?.remove();
   if (dayLink && o.flags.open) dayLink.insertAdjacentHTML('beforeend', `<span class="count" title="Open missing-photo flags">${o.flags.open}</span>`);
+  const menuCount = $('.menu-count');
+  if (menuCount) menuCount.textContent = o.flags.open || '';
   const c = o.coverage;
   const pct = (n) => (c.people ? Math.round((n / c.people) * 100) : 0);
   const tile = (label, big, note, { cls = '', href = '' } = {}) => `<div class="card tile ${cls} ${href ? 'go' : ''}" ${href ? `data-href="${href}"` : ''}><div class="label">${esc(label)}</div><div class="big">${esc(big)}</div><div class="note">${note}</div></div>`;
@@ -251,15 +264,16 @@ function flagCell(l) {
 
 function lessonTable(list, { compact = false, showDay = false, actions = false } = {}) {
   if (!list.length) return '<div class="empty">Nothing here.</div>';
-  return `<table><thead><tr>${showDay ? '<th>Day</th>' : ''}<th>Time</th><th>Student</th><th>Instructor</th><th>Permit photos</th><th>Flag</th>${actions ? '<th></th>' : ''}</tr></thead><tbody>
+  // On phones each row becomes a card (portal.css, "phones"): student and time first, then the photo pills.
+  return `<table class="cards lessons"><thead><tr>${showDay ? '<th>Day</th>' : ''}<th>Time</th><th>Student</th><th>Instructor</th><th>Permit photos</th><th>Flag</th>${actions ? '<th></th>' : ''}</tr></thead><tbody>
     ${list.map((l) => `<tr class="${compact ? 'row-go' : ''}" data-day="${esc(l.day)}" data-id="${esc(l.id)}">
-      ${showDay ? `<td class="time">${esc(niceDay(l.day))}</td>` : ''}
-      <td class="time">${esc(niceTime(l.start))}</td>
-      <td>${esc(l.student)}${l.ref ? `<div class="who">${esc(l.ref)}</div>` : ''}</td>
-      <td>${esc(l.instructor)}${!l.matched && !l.sample ? '<div class="who">no account</div>' : ''}${l.sample ? '<div class="who">sample</div>' : ''}</td>
-      <td>${sideChips(l.missing)}</td>
-      <td>${flagCell(l)}</td>
-      ${actions ? `<td>${actionCell(l)}</td>` : ''}</tr>`).join('')}</tbody></table>`;
+      ${showDay ? `<td class="time c-day">${esc(niceDay(l.day))}</td>` : ''}
+      <td class="time c-time">${esc(niceTime(l.start))}</td>
+      <td class="c-student">${esc(l.student)}${l.ref ? `<div class="who">${esc(l.ref)}</div>` : ''}</td>
+      <td class="c-inst" data-label="Instructor">${esc(l.instructor)}${!l.matched && !l.sample ? '<div class="who">no account</div>' : ''}${l.sample ? '<div class="who">sample</div>' : ''}</td>
+      <td class="c-photos">${sideChips(l.missing)}</td>
+      <td class="c-flag${flagCell(l) ? '' : ' c-empty'}">${flagCell(l)}</td>
+      ${actions ? `<td class="c-act${actionCell(l) ? '' : ' c-empty'}">${actionCell(l)}</td>` : ''}</tr>`).join('')}</tbody></table>`;
 }
 
 function actionCell(l) {
@@ -282,7 +296,8 @@ async function day(arg) {
     <div class="week">
       <button class="btn" data-go="${esc(d.prevWeek)}" title="Previous week">‹ Week</button>
       ${d.strip.map((s) => `<button class="day-cell ${s.day === d.day ? 'on' : ''} ${s.day === d.today ? 'today' : ''}" data-go="${esc(s.day)}">
-        <div class="dname">${esc(niceDay(s.day).split(' ')[0])}</div><div class="dnum">${esc(niceDay(s.day).split(' ').slice(1).join(' '))}</div>
+        <div class="dname">${esc(niceDay(s.day).split(' ')[0])}</div><div class="dnum"><span class="mon">${esc(niceDay(s.day).split(' ')[1])} </span>${esc(niceDay(s.day).split(' ')[2])}</div>
+        <div class="dmini" aria-hidden="true">${s.lessons || '·'}${s.missing ? '<i></i>' : ''}</div>
         <div class="dstats">${s.lessons ? `<span class="chip plain">${s.lessons} lesson${s.lessons === 1 ? '' : 's'}</span>` : '<span class="muted">No lessons</span>'}${s.missing ? `<span class="chip bad">${s.missing} missing</span>` : ''}</div></button>`).join('')}
       <button class="btn" data-go="${esc(d.nextWeek)}" title="Next week">Week ›</button>
     </div>
@@ -330,11 +345,11 @@ async function students(arg) {
   body.innerHTML = `
     <div class="filters"><input type="search" placeholder="Search a student's name" value="${esc(r.q)}" aria-label="Search">
       ${r.filters.map((f) => `<button class="chipbtn ${r.filter === f.id ? 'on' : ''}" data-filter="${esc(f.id)}">${esc(f.label)}</button>`).join('')}</div>
-    <div class="card">${r.students.length ? `<table><thead><tr><th>Student</th><th>Front</th><th>Back</th><th>Course completed</th></tr></thead><tbody>
+    <div class="card">${r.students.length ? `<table class="cards people"><thead><tr><th>Student</th><th>Front</th><th>Back</th><th>Course completed</th></tr></thead><tbody>
       ${r.students.map((s) => `<tr data-id="${esc(s.id)}">
-        <td><b>${esc(s.name)}</b><div class="who">Started ${esc(when(s.createdAt))}${s.by ? ` by ${esc(s.by)}` : ''}</div></td>
+        <td class="c-student"><b>${esc(s.name)}</b><div class="who">Started ${esc(when(s.createdAt))}${s.by ? ` by ${esc(s.by)}` : ''}</div></td>
         ${['front', 'back'].map((side) => sideCell(s[side], side)).join('')}
-        <td><div class="done-cell"><input type="date" value="${esc(s.completed)}" max="${esc(new Date(Date.now() - 7 * 3600e3).toISOString().slice(0, 10))}" aria-label="Completion date">
+        <td class="c-done" data-label="Course completed"><div class="done-cell"><input type="date" value="${esc(s.completed)}" max="${esc(new Date(Date.now() - 7 * 3600e3).toISOString().slice(0, 10))}" aria-label="Completion date">
           <button class="btn small" data-done>Save</button>${s.completed ? '<button class="link" data-clear>Clear</button>' : ''}</div>
           ${s.deleteOn ? `<div class="who">Photos delete on ${esc(niceDay(s.deleteOn))}, ${esc(s.deleteOn.slice(0, 4))}</div>` : '<div class="who">Not deleted while empty</div>'}
           ${s.completedBy ? `<div class="who">Set by ${esc(s.completedBy.by)} · ${esc(when(s.completedBy.at))}</div>` : ''}</td></tr>`).join('')}</tbody></table>` : `<div class="empty">${r.q ? 'No permit records with that name.' : 'Nothing in this list.'}</div>`}</div>`;
@@ -370,8 +385,9 @@ async function students(arg) {
 }
 
 function sideCell(p, side) {
-  if (!p) return '<td class="side-cell"><span class="chip bad">None</span></td>';
-  return `<td class="side-cell">${p.verified ? '<span class="chip ok">✓ Verified</span>' : '<span class="chip gold">On file</span>'}
+  const label = side === 'front' ? 'Front' : 'Back';
+  if (!p) return `<td class="side-cell" data-label="${label}"><span class="chip bad">None</span></td>`;
+  return `<td class="side-cell" data-label="${label}">${p.verified ? '<span class="chip ok">✓ Verified</span>' : '<span class="chip gold">On file</span>'}
     <div class="who">Sent ${esc(when(p.uploadedAt))}${p.by ? ` by ${esc(p.by)}` : ''}</div>
     ${p.verified ? `<div class="who">Verified by ${esc(p.verified.by)} · ${esc(when(p.verified.at))}</div>` : ''}
     <div class="acts"><button class="btn small" data-view="${esc(p.id)}" data-side="${side}">View</button>
@@ -402,12 +418,12 @@ async function instructors() {
   if (!r) return;
   body.innerHTML = `
     ${r.unmatched.length ? `<div class="banner">In the schedule but with no account (no pings reach them): ${r.unmatched.map((u) => `${esc(u.name)} (${u.lessons})`).join(', ')}.</div>` : ''}
-    <div class="card"><table><thead><tr><th>Name</th><th>Role</th><th>Last sign-in</th><th>Lessons today</th><th>Next 7 days</th><th>Missing photos</th><th>Open flags</th><th>Photos sent (30 days)</th></tr></thead><tbody>
-    ${r.people.map((p) => `<tr><td><b>${esc(p.name)}</b><div class="who">${esc(p.username)}${p.active ? '' : ' · turned off'}</div></td>
-      <td>${esc(ROLE[p.role] || p.role)}</td><td>${esc(ago(p.lastSignIn))}<div class="who">last seen ${esc(ago(p.lastSeen))}</div></td>
-      <td>${p.lessonsToday}</td><td>${p.lessonsWeek}</td>
-      <td>${p.missingWeek ? `<span class="chip bad">${p.missingWeek}</span>` : '0'}</td>
-      <td>${p.openFlags ? `<span class="chip bad">${p.openFlags}</span>` : '0'}</td><td>${p.uploads30}</td></tr>`).join('')}
+    <div class="card"><table class="cards team"><thead><tr><th>Name</th><th>Role</th><th>Last sign-in</th><th>Lessons today</th><th>Next 7 days</th><th>Missing photos</th><th>Open flags</th><th>Photos sent (30 days)</th></tr></thead><tbody>
+    ${r.people.map((p) => `<tr><td class="c-student"><b>${esc(p.name)}</b><div class="who">${esc(p.username)}${p.active ? '' : ' · turned off'}</div></td>
+      <td data-label="Role">${esc(ROLE[p.role] || p.role)}</td><td data-label="Last sign-in">${esc(ago(p.lastSignIn))}<div class="who">last seen ${esc(ago(p.lastSeen))}</div></td>
+      <td data-label="Lessons today">${p.lessonsToday}</td><td data-label="Next 7 days">${p.lessonsWeek}</td>
+      <td data-label="Missing photos">${p.missingWeek ? `<span class="chip bad">${p.missingWeek}</span>` : '0'}</td>
+      <td data-label="Open flags">${p.openFlags ? `<span class="chip bad">${p.openFlags}</span>` : '0'}</td><td data-label="Photos sent (30 days)">${p.uploads30}</td></tr>`).join('')}
     </tbody></table></div>`;
 }
 
@@ -427,7 +443,7 @@ async function settings() {
       <button class="btn" data-install ${installPrompt ? '' : 'disabled'}>Install as an app</button></div>
       <p class="muted small">${installPrompt ? 'Installs a Glovebox Office window on this PC (Start menu and taskbar).' : 'Already installed, or use the install icon in the address bar.'}</p></div>
     <div class="card"><h2>Lesson schedule</h2>
-      <p class="muted small">Import the schedule export: it replaces the lessons on the days the file covers. The real TDS format is added once Earlie sends an export.</p>
+      <p class="muted small">Import the schedule export: it replaces the lessons on the days the file covers. The real TDS format is added once Earlie sends an export. Run today's check pings every instructor whose students still need photos, each time you press it (times only, no names).</p>
       <div class="form-row"><select data-format>${(formats?.formats || []).map((f) => `<option value="${esc(f.id)}">${esc(f.label)}</option>`).join('')}</select>
         <input type="file" accept=".csv,text/csv" data-file><button class="btn primary" data-import>Import</button></div>
       <div class="form-row"><button class="btn" data-check>Run today's check</button>
@@ -459,7 +475,12 @@ async function settings() {
   });
   $('[data-check]', body).addEventListener('click', async () => {
     const r = await act(() => api('/admin/schedule/check', {}));
-    if (r) out.textContent = `${r.day}: ${r.lessons} lessons, ${r.missing} missing photos, ${r.newAlerts} new flags, ${r.phonesReached} phones pinged.`;
+    const n = (k, w) => `${k} ${w}${k === 1 ? '' : 's'}`;
+    if (r) out.textContent = `${r.day}: ${n(r.lessons, 'lesson')}, ${r.missing} missing photos, ${n(r.newAlerts, 'new flag')}. `
+      + `${n(r.instructorsPinged, 'ping')} sent (${n(r.phonesReached, 'phone')}).`
+      + `${r.instructorsNoPings ? ` ${n(r.instructorsNoPings, 'instructor')} with pings turned off.` : ''}`
+      + `${r.unmatched ? ` ${n(r.unmatched, 'lesson')} with no matching account.` : ''} Each press pings again.`;
+    if (r) toast(`${n(r.instructorsPinged, 'ping')} sent.`);
   });
   $('[data-sample]', body).addEventListener('click', async () => {
     const r = await act(() => api('/admin/schedule/sample', {}));

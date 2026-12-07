@@ -3,7 +3,8 @@
 // set before the first paint and there's no flash. portal.js calls window.ksTheme.set() from Settings.
 (function () {
   var KEY = 'ksdsPortalTheme';
-  var BAR = { dark: '#0f1d45', light: '#ffffff' }; // window title bar of the installed app
+  // Window title bar / phone status bar: the sidebar's blue in both looks (Light's matches the phone app's header).
+  var BAR = { dark: '#0f1d45', light: '#14285f' };
   function apply(mode) {
     mode = mode === 'light' ? 'light' : 'dark';
     var root = document.documentElement;

@@ -26,10 +26,18 @@
   --on-danger: #1b0b09;
   --shadow: none;
   --radius: 12px;
+  /* The sidebar (and the phone top bar): school blue in both looks. */
+  --side-bg: var(--header);
+  --side-ink: var(--ink);
+  --side-muted: var(--muted);
+  --side-line: var(--line);
+  --side-hover: var(--hover);
+  --side-on-bg: var(--gold-soft);
+  --side-on-ink: var(--gold-ink);
   font-family: system-ui, "Segoe UI", Roboto, sans-serif;
   color-scheme: dark;
 }
-/* Light: white cards and sidebar on a soft grey page, navy ink, Key Skills yellow on buttons and the current section.
+/* Light: white cards on a soft grey page, a solid blue sidebar, navy ink, Key Skills yellow on buttons and the current section.
    Status colours are deepened so they read on white (green verified, red missing, amber partial). */
 :root[data-theme="light"] {
   --bg: #f2f4f8;
@@ -55,6 +63,14 @@
   --danger-line: #f0b2aa;
   --on-danger: #ffffff;
   --shadow: 0 1px 2px rgba(17, 26, 46, .05), 0 1px 3px rgba(17, 26, 46, .07);
+  /* Solid blue sidebar, the same blue as the phone app's Light header, with white text. */
+  --side-bg: #14285f;
+  --side-ink: #ffffff;
+  --side-muted: rgba(255, 255, 255, .72);
+  --side-line: rgba(255, 255, 255, .16);
+  --side-hover: rgba(255, 255, 255, .10);
+  --side-on-bg: rgba(255, 255, 255, .18);
+  --side-on-ink: #ffffff;
   color-scheme: light;
 }
 * { box-sizing: border-box; }
@@ -65,19 +81,21 @@ a { color: var(--gold-ink); }
 .hidden { display: none !important; }
 
 /* ---------- shell ---------- */
-.shell { display: grid; grid-template-columns: 232px 1fr; min-height: 100vh; background: linear-gradient(to right, var(--header) 232px, var(--bg) 232px); }
-.side { background: var(--header); border-right: 1px solid var(--line); display: flex; flex-direction: column; padding: 18px 12px; position: sticky; top: 0; height: 100vh; }
+.shell { display: grid; grid-template-columns: 232px 1fr; min-height: 100vh; background: linear-gradient(to right, var(--side-bg) 232px, var(--bg) 232px); }
+.side { background: var(--side-bg); color: var(--side-ink); border-right: 1px solid var(--side-line); display: flex; flex-direction: column; padding: 18px 12px; position: sticky; top: 0; height: 100vh; }
+.drawer { display: contents; }
+.menu-btn { display: none; }
 .brand { display: flex; align-items: center; gap: 10px; padding: 4px 10px 20px; font-weight: 700; font-size: 16px; }
 .brand img { width: 34px; height: 34px; border-radius: 8px; }
-.brand small { display: block; font-weight: 500; color: var(--muted); font-size: 12px; }
+.brand small { display: block; font-weight: 500; color: var(--side-muted); font-size: 12px; }
 .nav { display: flex; flex-direction: column; gap: 4px; }
-.nav a { display: flex; align-items: center; gap: 10px; padding: 10px 12px; border-radius: 10px; color: var(--ink); text-decoration: none; font-weight: 500; }
-.nav a:hover { background: var(--hover); }
-.nav a.on { background: var(--gold-soft); color: var(--gold-ink); box-shadow: inset 3px 0 0 var(--brand); }
+.nav a { display: flex; align-items: center; gap: 10px; padding: 10px 12px; border-radius: 10px; color: var(--side-ink); text-decoration: none; font-weight: 500; }
+.nav a:hover { background: var(--side-hover); }
+.nav a.on { background: var(--side-on-bg); color: var(--side-on-ink); font-weight: 700; box-shadow: inset 4px 0 0 var(--brand); }
 .nav .ico { width: 20px; text-align: center; }
 .nav .count { margin-left: auto; background: var(--danger); color: var(--on-danger); border-radius: 999px; padding: 0 8px; font-size: 12px; font-weight: 700; }
-.side-foot { margin-top: auto; padding: 12px; font-size: 13px; color: var(--muted); border-top: 1px solid var(--line); }
-.side-foot b { color: var(--ink); display: block; }
+.side-foot { margin-top: auto; padding: 12px; font-size: 13px; color: var(--side-muted); border-top: 1px solid var(--side-line); }
+.side-foot b { color: var(--side-ink); display: block; }
 
 .main { padding: 26px 34px 60px; min-width: 0; }
 .top { display: flex; align-items: center; gap: 14px; margin-bottom: 20px; flex-wrap: wrap; }
@@ -187,3 +205,122 @@ td.time { white-space: nowrap; font-variant-numeric: tabular-nums; font-weight: 
 dl.kv { display: grid; grid-template-columns: 160px 1fr; gap: 8px 14px; margin: 0; }
 dl.kv dt { color: var(--muted); }
 dl.kv dd { margin: 0; }
+.dmini { display: none; }
+
+/* ---------- phones (below 700px) ----------
+   The sidebar becomes a top bar with a menu button that opens the sections as a drawer; tables become stacked
+   cards (key info first); every tap target is at least 44px; nothing scrolls sideways. */
+@media (max-width: 700px) {
+  html, body { font-size: 16px; }
+  .shell { display: block; background: var(--bg); }
+  .side { position: sticky; top: 0; z-index: 6; height: auto; flex-direction: row; align-items: center; gap: 8px; border-right: 0;
+    border-bottom: 1px solid var(--side-line); padding: calc(6px + env(safe-area-inset-top)) 8px 6px 12px; }
+  .brand { padding: 0; flex: 1; font-size: 16px; }
+  .brand img { width: 30px; height: 30px; }
+  .menu-btn { display: inline-flex; align-items: center; justify-content: center; gap: 8px; min-width: 48px; height: 48px; padding: 0 12px;
+    background: transparent; border: 1px solid var(--side-line); border-radius: 12px; color: var(--side-ink); cursor: pointer; }
+  .menu-btn:focus-visible { outline: 2px solid var(--brand); outline-offset: 1px; }
+  .bars, .bars::before, .bars::after { display: block; width: 20px; height: 2px; border-radius: 2px; background: currentColor; transition: transform .15s; }
+  .bars { position: relative; }
+  .bars::before, .bars::after { content: ""; position: absolute; left: 0; }
+  .bars::before { top: -6px; }
+  .bars::after { top: 6px; }
+  .menu-open .bars { background: transparent; }
+  .menu-open .bars::before { transform: translateY(6px) rotate(45deg); }
+  .menu-open .bars::after { transform: translateY(-6px) rotate(-45deg); }
+  .menu-count:empty { display: none; }
+  .menu-count { background: var(--danger); color: var(--on-danger); border-radius: 999px; padding: 0 7px; font-size: 12px; font-weight: 700; line-height: 20px; }
+  .drawer { display: none; }
+  .menu-open .drawer { display: flex; flex-direction: column; position: fixed; left: 0; right: 0; bottom: 0; top: calc(61px + env(safe-area-inset-top));
+    background: var(--side-bg); padding: 12px 12px calc(16px + env(safe-area-inset-bottom)); overflow-y: auto; z-index: 6; }
+  .nav a { min-height: 52px; font-size: 17px; padding: 12px 14px; }
+  .side-foot { margin-top: 16px; }
+
+  .main { padding: 18px 14px 48px; }
+  .top { gap: 10px; margin-bottom: 16px; }
+  .top h1 { font-size: 22px; line-height: 1.25; }
+  .top .sub { font-size: 14px; margin-top: 2px; }
+
+  .btn { min-height: 44px; padding: 10px 16px; border-radius: 11px; }
+  .btn.small { min-height: 44px; padding: 8px 14px; font-size: 15px; }
+  .link { min-height: 44px; display: inline-flex; align-items: center; font-size: 15px; }
+  input[type=text], input[type=search], input[type=password], input[type=date], select { min-height: 44px; font-size: 16px; }
+  .toast { left: 12px; right: 12px; bottom: calc(14px + env(safe-area-inset-bottom)); }
+
+  .grid { gap: 12px; }
+  .tiles { grid-template-columns: 1fr 1fr; margin-bottom: 14px; }
+  .tiles > .tile:first-child { grid-column: 1 / -1; }
+  .card { padding: 14px; }
+  .tile { padding: 12px 14px; }
+  .tile .big { font-size: 26px; }
+  .tile .note, .tile .label { font-size: 13px; }
+  .banner { font-size: 15px; }
+
+  .filters input[type=search] { width: 100%; }
+  .filters .chipbtn { min-height: 44px; padding: 8px 14px; }
+  .form-row > * { flex: 1 1 auto; }
+  .form-row input[type=file] { width: 100%; min-height: 44px; }
+  dl.kv { grid-template-columns: 1fr; gap: 2px; }
+  dl.kv dd { margin-bottom: 10px; overflow-wrap: anywhere; }
+  .gate { padding: 16px; }
+  .gate .card { width: 100%; max-width: 420px; }
+  .gate .btn { min-height: 48px; }
+  .viewer { padding: 12px; }
+  .viewer img { max-width: 100%; max-height: 72vh; }
+
+  /* Tables -> cards. */
+  table.cards, table.cards tbody { display: block; }
+  table.cards thead { display: none; }
+  table.cards tr { display: flex; flex-wrap: wrap; align-items: baseline; gap: 8px 12px; background: var(--surface); box-shadow: var(--shadow); border: 1px solid var(--line);
+    border-radius: 12px; padding: 14px; margin-bottom: 10px; }
+  table.cards tr:last-child { margin-bottom: 0; }
+  table.cards td { display: block; padding: 0; border: 0; min-width: 0; }
+  table.cards td.c-empty { display: none; }
+  table.cards td[data-label]::before { content: attr(data-label); display: block; font-size: 12px; font-weight: 600; text-transform: uppercase;
+    letter-spacing: .04em; color: var(--muted); margin-bottom: 3px; }
+  table.cards .c-student { flex: 1 1 60%; order: 1; font-size: 17px; font-weight: 700; overflow-wrap: anywhere; }
+  table.cards .c-student b { font-weight: 700; }
+  table.cards .c-student .who { font-size: 13px; font-weight: 400; }
+  tr.row-go:hover td { background: none; }
+  /* A card holding a card list loses its own frame, so cards don't sit inside cards. */
+  .card:has(table.cards) { background: none; border: 0; padding: 0; box-shadow: none; }
+  .card:has(table.cards) > h2 { margin: 4px 2px 10px; }
+
+  /* Lesson cards: student · time, then the photo pills, instructor, flag, actions. */
+  table.lessons .c-day, table.lessons .c-time { order: 2; margin-left: auto; font-size: 15px; text-align: right; }
+  table.lessons .c-day + .c-time { margin-left: 0; }
+  table.lessons tr:has(.c-day) .c-student { flex: 1 1 0; }
+  table.lessons .c-photos { order: 3; flex-basis: 100%; display: flex; flex-wrap: wrap; gap: 6px; }
+  table.lessons .c-inst { order: 4; flex: 1 1 45%; }
+  table.lessons .c-flag { order: 5; flex: 1 1 45%; }
+  table.lessons .c-act { order: 6; flex-basis: 100%; }
+  table.lessons .c-act .btn { width: 100%; }
+  .chip { font-size: 13px; padding: 4px 11px; }
+  .resolve { flex-direction: column; }
+  .resolve input { font-size: 16px; padding: 10px 12px; }
+
+  /* Student cards: name, then Front | Back side by side, then the completion date. */
+  table.people .c-student { flex-basis: 100%; }
+  table.people .side-cell { order: 2; flex: 1 1 40%; min-width: 0; }
+  table.people .side-cell .acts { flex-direction: column; align-items: stretch; }
+  table.people .side-cell .acts .btn, table.people .side-cell .acts .link { width: 100%; justify-content: center; }
+  table.people .c-done { order: 3; flex-basis: 100%; }
+  .done-cell input[type=date] { flex: 1 1 160px; }
+
+  /* Instructor cards: name, then a two-column list of numbers. */
+  table.team tr { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+  table.team .c-student { grid-column: 1 / -1; }
+
+  /* Calendar: ‹ Week | Week › on one row, the seven days below as compact cells. */
+  .week { grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 4px; margin-bottom: 14px; }
+  .week > .btn:first-child { grid-row: 1; grid-column: 1 / 4; }
+  .week > .btn:last-child { grid-row: 1; grid-column: 5 / 8; }
+  .day-cell { grid-row: 2; min-height: 64px; padding: 8px 2px; text-align: center; border-radius: 10px; }
+  .day-cell .dname { font-size: 12px; }
+  .day-cell.today .dname::after { content: none; }
+  .day-cell.today .dnum { color: var(--gold-ink); }
+  .day-cell .dnum { font-size: 18px; margin: 2px 0; }
+  .day-cell .mon, .day-cell .dstats { display: none; }
+  .dmini { display: flex; justify-content: center; align-items: center; gap: 3px; font-size: 12px; color: var(--muted); }
+  .dmini i { width: 7px; height: 7px; border-radius: 50%; background: var(--danger); }
+}

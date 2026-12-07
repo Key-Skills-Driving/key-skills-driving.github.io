@@ -134,6 +134,10 @@ function fakeEnv({ lessons, permits, alerts = [] }) {
       throw new Error(`unexpected query: ${sql}`);
     },
     run: async () => {
+      if (sql.includes('UPDATE permit_alerts SET pinged')) {
+        for (const r of JSON.parse(args[0])) { const a = alerts.find((x) => x.lesson_id === r.id); if (a) a.pinged = Math.max(a.pinged, r.n); }
+        return { meta: { changes: 1 } };
+      }
       if (!sql.includes('INSERT OR IGNORE INTO permit_alerts')) throw new Error(`unexpected write: ${sql}`);
       for (const r of JSON.parse(args[2])) if (!alerts.some((x) => x.lesson_id === r.lesson_id)) alerts.push({ ...r, day: args[0], checked_at: args[1] });
       return { meta: { changes: 1 } };
@@ -172,6 +176,14 @@ test('the check pings each instructor once with only their lessons, records ever
   assert.equal(again.newAlerts, 0);
   assert.equal(again.missing, 4);
   assert.equal(calls.length, 0, 'nobody pinged twice the same day');
+  // An admin pressing Run today's check pings again every time, but never a lesson the office resolved.
+  alerts.find((a) => a.lesson_id === 'l3').resolved_at = 1;
+  for (let i = 0; i < 2; i++) {
+    calls.length = 0;
+    const forced = await dailyCheck(env, Date.UTC(2026, 11, 7, 16, 0), { notify, force: true });
+    assert.deepEqual(forced, { day, lessons: 5, missing: 4, newAlerts: 0, instructorsPinged: 1, phonesReached: 2, unmatched: 1, repeat: true, lessonsPinged: 1, instructorsNoPings: 1 });
+    assert.deepEqual(calls, [{ accountId: 'pat', items: ['07:30 both'] }, { accountId: 'sam', items: ['07:30 both'] }]);
+  }
 });
 
 test('a day with no lessons does nothing', async () => {
@@ -326,7 +338,7 @@ test('the week list and the name search', async () => {
   assert.deepEqual(later.students, []);
 });
 
-test('running the check records each missing lesson once; a re-import or a second run pings no one again', async () => {
+test('running the check records each missing lesson once; a re-import keeps the flags and a second run by hand pings again', async () => {
   const r = await api('/admin/schedule/check', { body: {}, auth: admin });
   assert.equal(r.http, 200, r.error);
   assert.equal(r.day, '2026-12-07');
@@ -342,6 +354,8 @@ test('running the check records each missing lesson once; a re-import or a secon
   const again = await api('/admin/schedule/check', { body: {}, auth: admin });
   assert.equal(again.newAlerts, 0);
   assert.equal(again.missing, 6);
+  assert.equal(again.repeat, true, 'a run by hand pings again (no phone has pings on here, so none reached)');
+  assert.equal(sql('SELECT COUNT(*) AS n FROM permit_alerts')[0].n, 6, 'still one flag per lesson');
   const list = await api('/admin/permits/missing', { auth: admin });
   assert.ok(list.students.every((s) => s.lessons.every((l) => l.checked)));
 });
