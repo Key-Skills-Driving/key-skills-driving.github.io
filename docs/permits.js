@@ -10,6 +10,10 @@
 // a close-up decode frame is never saved as the permit photo. Only when the barcode was read from a picture
 // that holds the whole card (barcode small in the frame, see namesIn) is that picture the back, and step 2
 // is skipped. 3) The front photo.
+// v3.26.0: a name that doesn't fit is offered with close spellings and nicknames ("Did you mean…?", never
+// picked on its own). If the chosen lesson's name is spelled differently from the permit, the sent screen
+// offers "Fix spelling on file?" (POST /permits/fix-name). A name that fits no lesson at all can be sent on
+// as it is after a tap ("Not on my schedule"), which leaves the office a note (POST /permits/unmatched).
 // Each photo is drawn to a canvas (1600 px on the long side, JPEG quality 0.8), which carries no location
 // or camera details, and is sent at once as bytes to the school server. Nothing is written to this phone
 // (no camera roll, no IndexedDB, no offline queue) and nothing goes to an AI. Instructors can't list or
@@ -17,7 +21,7 @@
 //
 // Admins (#/permits): search by name; photos come from the server only for a signed-in admin, are shown
 // from memory, and are dropped when the screen closes. The server logs every search and view.
-import { parseAamvaNames, displayName, matchStudents } from './permit-match.js';
+import { parseAamvaNames, displayName, matchStudents, spellingDiffers, permitSpelling } from './permit-match.js';
 
 let deps = null; // { app, header, backLink, esc, toast, go, api, session, isAdmin }
 const LONG_SIDE = 1600;
@@ -255,6 +259,7 @@ export function renderPermit() {
     body = `<section class="card pm-sent">
         <div class="pm-sent-mark">${CHECK}</div>
         <p class="ok-line">Back and front sent to the office. Nothing was kept on this phone.</p>
+        ${fixOffer()}
         <div class="two"><button class="btn btn-outline" data-action="pm-again">Next permit</button>
           <button class="btn btn-white" data-action="pm-done">Done</button></div>
       </section>`;
@@ -325,18 +330,28 @@ function whoStep() {
   const scannedName = cap.scanned ? displayName(cap.scanned) : '';
   const r = matchStudents(cap.scanned, cap.lessons || [], cap.today);
   const seen = new Set();
-  const options = [...r.matches.map((c) => ({ ...c, best: true })), ...r.pick].filter((c) => !seen.has(c.lessonId) && seen.add(c.lessonId)).slice(0, 6);
+  // Names that fit, then close spellings ("Did you mean…?"), then that day's students.
+  const options = [...r.matches.map((c) => ({ ...c, best: true })), ...r.close.map((c) => ({ ...c, close: true })), ...r.pick]
+    .filter((c) => !seen.has(c.lessonId) && seen.add(c.lessonId)).slice(0, 6);
   cap.options = options;
+  const fits = r.matches.length + r.close.length;
+  const noMatch = !!cap.scanned && !fits;
   const lead = cap.scanned
-    ? `Barcode says <strong>${esc(scannedName)}</strong>. ${r.matches.length > 1 ? 'More than one of your students fits: pick one.' : r.matches.length ? 'Is this them?' : 'No one by that name in your lessons this week.'}`
+    ? `Barcode says <strong>${esc(scannedName)}</strong>. ${r.matches.filter((c) => c.score >= 2).length > 1 ? 'More than one of your students fits: pick one.' : fits ? 'Did you mean…?' : 'No one by that name or a close spelling in your lessons this week.'}`
     : options.length ? 'Pick the student, or type their name.' : "Type the student's full name.";
   const off = cap.busy ? ' disabled' : '';
   const list = options.length
-    ? `<div class="pm-pick">${options.map((c, i) => `<button class="pm-pick-btn${c.best ? ' best' : ''}" data-action="pm-pick" data-i="${i}"${off}>
+    ? `<div class="pm-pick">${options.map((c, i) => `<button class="pm-pick-btn${c.best || c.close ? ' best' : ''}" data-action="pm-pick" data-i="${i}"${off}>
           <span class="pm-pick-name">${esc(c.student)}</span><span class="pm-pick-when">${esc(lessonWhen(c))}</span></button>`).join('')}</div>`
+    : '';
+  // No match at all: send it on under the permit's name; the office gets a note to sort it out.
+  const unmatched = noMatch
+    ? `<button class="btn btn-primary btn-block" data-action="pm-unmatched"${off}>${cap.busy && cap.choice?.via === 'unmatched' ? 'Sending…' : `Not on my schedule: send as ${esc(scannedName)}`}</button>
+      <p class="hint">The office gets a note with this name, your name and the time, to sort out.</p>`
     : '';
   return `<section class="card pm-who">
       <p class="pm-who-lead">${lead}</p>
+      ${unmatched}
       ${list}
       <label class="field"><span class="label">${options.length ? 'Someone else' : "Student's full name"}</span>
         <input id="pm-name" type="text" autocomplete="off" autocapitalize="words" spellcheck="false" maxlength="80" value="${esc(cap.typed ?? scannedName)}"></label>
@@ -443,7 +458,7 @@ async function gotBarcode(c, names, backBlob) {
   const { confident } = matchStudents(names, c.lessons || [], c.today);
   if (confident) {
     c.auto = confident;
-    return choose(c, { lessonId: confident.lessonId, name: confident.student, via: 'barcode' });
+    return choose(c, { lessonId: confident.lessonId, name: confident.student, via: 'barcode', fixable: true });
   }
   rerenderPermit(c);
 }
@@ -504,8 +519,17 @@ async function choose(c, choice) {
   rerenderPermit(c);
   try {
     if (!c.studentId) {
-      const body = choice.lessonId ? { lessonId: choice.lessonId, via: choice.via } : { name: choice.name, via: choice.via };
-      c.studentId = (await call('/permits/student', { body })).studentId;
+      if (choice.via === 'unmatched') {
+        c.studentId = (await call('/permits/unmatched', { body: { name: choice.name } })).studentId;
+      } else {
+        const body = choice.lessonId ? { lessonId: choice.lessonId, via: choice.via } : { name: choice.name, via: choice.via };
+        c.studentId = (await call('/permits/student', { body })).studentId;
+      }
+      // Matched to a lesson whose name is spelled differently from the permit: offer the permit's spelling
+      // when the permit is sent (fixOffer). Only for a name the barcode fitted, never a plain pick.
+      c.fix = choice.fixable && c.scanned && spellingDiffers(c.scanned, choice.name)
+        ? { studentId: c.studentId, from: choice.name, to: permitSpelling(c.scanned, choice.name), state: '' }
+        : null;
     }
     if (c.backBlob) {
       await call(`/permits/upload?student=${c.studentId}&side=back`, { bytes: await c.backBlob.arrayBuffer(), seconds: 60 });
@@ -539,13 +563,51 @@ function pick(el) {
   const c = cap;
   const o = c.options?.[Number(el.dataset.i)];
   if (!o || c.busy) return;
-  choose(c, { lessonId: o.lessonId, name: o.student, via: o.best ? 'barcode' : 'picked' });
+  choose(c, { lessonId: o.lessonId, name: o.student, via: o.best ? 'barcode' : o.close ? 'close' : 'picked', fixable: !!(o.best || o.close) });
+}
+
+// The barcode's name fits no lesson, not even closely, and the instructor confirmed it: send it on under the
+// permit's name (the server notes it for the office: name, instructor, time, their nearest lesson).
+function sendUnmatched() {
+  const c = cap;
+  if (!c.scanned || c.busy) return;
+  choose(c, { name: displayName(c.scanned), via: 'unmatched' });
+}
+
+// "Fix spelling on file?" on the sent screen: the permit's spelling replaces the schedule's for this student.
+function fixOffer() {
+  const { esc } = deps;
+  const f = cap.fix;
+  if (!f) return '';
+  if (f.state === 'done') return `<p class="hint pm-fix">${CHECK}Spelling on file is now <strong>${esc(f.to)}</strong>.</p>`;
+  return `<div class="pm-fix">
+      <p class="hint">On file: <strong>${esc(f.from)}</strong> · Permit: <strong>${esc(f.to)}</strong></p>
+      <button class="btn btn-outline btn-block" data-action="pm-fix"${f.state === 'busy' ? ' disabled' : ''}>${f.state === 'busy' ? 'Fixing…' : 'Fix spelling on file?'}</button>
+      ${f.error ? `<p class="error-line">${esc(f.error)}</p>` : ''}
+    </div>`;
+}
+
+async function fixSpelling() {
+  const c = cap;
+  const f = c?.fix;
+  if (!f || f.state) return;
+  f.state = 'busy';
+  f.error = '';
+  rerenderPermit(c);
+  try {
+    await call('/permits/fix-name', { body: { studentId: f.studentId, name: f.to } });
+    f.state = 'done';
+  } catch (err) {
+    f.state = '';
+    f.error = err.message;
+  }
+  rerenderPermit(c);
 }
 
 // Back to the back's camera, reading the barcode again.
 function backAgain(c = cap) {
   dropShot();
-  Object.assign(c, { step: 'scan', manual: false, scanFail: false, scanned: null, typed: undefined, choice: null, auto: null, error: '', busy: false });
+  Object.assign(c, { step: 'scan', manual: false, scanFail: false, scanned: null, typed: undefined, choice: null, auto: null, fix: null, error: '', busy: false });
   rerenderPermit(c);
   if (c.stream) scanLoop(c);
   else openCamera(c);
@@ -611,9 +673,11 @@ export function renderPermitsAdmin() {
       q: '', students: null, busy: false, error: '', photos: {},
       miss: { range: 'today', q: '', data: null, busy: false, error: '' },
       sched: { formats: [], format: '', busy: '', result: '', error: '' },
+      odd: { data: null, error: '', showFixes: false },
     };
     loadMissing();
     loadFormats();
+    loadUnmatched();
   }
   const v = adminView;
   const when = (ms) => new Date(ms).toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' });
@@ -634,6 +698,7 @@ export function renderPermitsAdmin() {
     ? v.students.map((s) => `<section class="card pm-student">
         <h2 class="card-title">${esc(s.name)}</h2>
         <p class="hint">Taken ${esc(when(s.createdAt))}${s.by ? ` by ${esc(s.by)}` : ''}</p>
+        ${s.nameFix ? `<p class="hint">Spelling fixed from the permit${s.nameFix.by ? ` by ${esc(s.nameFix.by)}` : ''}, ${esc(when(s.nameFix.at))} (was “${esc(s.nameFix.was)}”)</p>` : ''}
         <div class="pm-sides">${photo(s.front, 'front')}${photo(s.back, 'back')}</div>
         ${completed(s)}
       </section>`).join('')
@@ -641,6 +706,7 @@ export function renderPermitsAdmin() {
   app.innerHTML = `${header({ left: backLink('/settings', 'Settings'), title: 'Permits' })}
     <main class="view permits">
       ${missingCard(v.miss)}
+      ${unmatchedCard(v.odd)}
       ${scheduleCard(v.sched, v.miss.data)}
       <h2 class="card-title pm-heading">Find a permit</h2>
       <section class="card">
@@ -700,6 +766,56 @@ function missingCard(m) {
       ${m.error ? `<p class="error-line">${esc(m.error)}</p>` : ''}
       ${list}
     </section>`;
+}
+
+// Permits whose name fit none of the instructor's lessons (sent on after they confirmed), and spellings
+// instructors fixed from a permit. Admins mark the unmatched ones handled.
+function unmatchedCard(o) {
+  const { esc } = deps;
+  const d = o.data;
+  const stamp = (ms) => new Date(ms).toLocaleString(undefined, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
+  let list = '';
+  if (d) {
+    list = d.open.length
+      ? d.open.map((u) => `<div class="pm-miss">
+          <p><strong>${esc(u.name)}</strong><br><span class="hint">${esc(u.instructor || 'Unknown instructor')} · ${esc(stamp(u.at))}${u.lesson ? ` · their ${esc(niceTime(u.lesson.start))} lesson (${esc(u.lesson.student)})` : ' · no lesson that day'}</span></p>
+          <button class="btn" data-action="pm-odd-done" data-id="${esc(u.id)}">Mark handled</button>
+        </div>`).join('')
+      : '<p class="ok-line">None waiting.</p>';
+    if (d.fixes.length) {
+      list += `<button class="btn btn-block" data-action="pm-odd-fixes">${o.showFixes ? 'Hide' : 'Show'} spelling fixes (${d.fixes.length})</button>`;
+      if (o.showFixes) list += `<ul class="pm-lessons">${d.fixes.map((f) => `<li>“${esc(f.from)}” → <strong>${esc(f.to)}</strong> <span class="hint">${esc(f.by)} · ${esc(stamp(f.at))}</span></li>`).join('')}</ul>`;
+    }
+  }
+  return `<section class="card">
+      <h2 class="card-title">Unmatched permits</h2>
+      <p class="hint">Permits whose name matched none of that instructor's lessons. The photos are on file under the permit's name; check the student in TDS.</p>
+      ${o.error ? `<p class="error-line">${esc(o.error)}</p>` : ''}
+      ${list}
+    </section>`;
+}
+
+async function loadUnmatched() {
+  const v = adminView;
+  try {
+    v.odd.data = await call('/admin/permits/unmatched');
+    v.odd.error = '';
+  } catch (err) {
+    v.odd.error = err.message;
+  }
+  rerender(v);
+}
+
+async function resolveUnmatched(el) {
+  const v = adminView;
+  el.disabled = true;
+  try {
+    await call('/admin/permits/unmatched/resolve', { body: { id: el.dataset.id } });
+    deps.toast('Marked handled');
+  } catch (err) {
+    v.odd.error = err.message;
+  }
+  loadUnmatched();
 }
 
 function scheduleCard(s, d) {
@@ -906,6 +1022,8 @@ export const permitActions = {
     renderPermit();
   },
   'pm-pick': (el) => pick(el),
+  'pm-unmatched': () => sendUnmatched(),
+  'pm-fix': () => fixSpelling(),
   'pm-use-name': () => useName(),
   'pm-back-again': () => backAgain(),
   'pm-again': () => {
@@ -928,6 +1046,11 @@ export const permitActions = {
   'pm-sample-load': () => sampleSchedule(false),
   'pm-sample-clear': () => sampleSchedule(true),
   'pm-save-done': (el) => saveCompleted(el),
+  'pm-odd-done': (el) => resolveUnmatched(el),
+  'pm-odd-fixes': () => {
+    adminView.odd.showFixes = !adminView.odd.showFixes;
+    renderPermitsAdmin();
+  },
 };
 
 export function permitKeydown(e) {

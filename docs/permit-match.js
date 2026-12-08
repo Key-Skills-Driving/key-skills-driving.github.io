@@ -99,12 +99,117 @@ export function nameScore(scanned, student) {
   return prefixMeets(F, C) || meets(M, C) ? 1 : 0;
 }
 
+// ---------- close matches ("Did you mean…?") ----------
+// For a scanned name that fits no lesson as above: misspellings either side (a typo in the schedule or a
+// misread), nicknames, and a student who goes by the middle name. These are never picked on their own:
+// they're offered for the instructor to tap.
+
+// Common nickname groups (English and Spanish). Each word in a group is a name for the same person.
+const NICK_GROUPS = [
+  'alexander alex alec xander', 'alexandra alex alexa lexi sasha', 'andrew andy drew', 'anthony tony',
+  'benjamin ben benny', 'catherine katherine kathryn kate katie cathy kathy kat', 'christopher chris topher',
+  'christina christine chris tina', 'daniel dan danny', 'david dave davey', 'deborah debra deb debbie',
+  'dominic dom', 'edward ed eddie ted ned', 'elizabeth liz lizzie beth betty eliza libby', 'emily em emmy',
+  'francisco frank paco pancho', 'gabriel gabe', 'gabriela gabriella gabby gaby', 'gregory greg',
+  'isabella isabel isabelle bella izzy', 'jacob jake', 'james jim jimmy jamie', 'jennifer jen jenny',
+  'jessica jess jessie', 'jonathan jon jonny', 'john johnny jack', 'jose pepe', 'joseph joe joey',
+  'joshua josh', 'katherine kate katie kat', 'kimberly kim', 'lawrence larry', 'margaret maggie meg peggy',
+  'matthew matt', 'michael mike mikey mick', 'nicholas nick nicky', 'nathaniel nathan nate', 'patricia pat patty trish',
+  'patrick pat', 'rebecca becca becky', 'richard rick ricky rich dick', 'robert rob bob bobby robbie bert',
+  'ronald ron ronnie', 'samantha sam sammy', 'samuel sam sammy', 'stephanie steph', 'steven stephen steve',
+  'susan sue suzy', 'theodore theo ted teddy', 'thomas tom tommy', 'timothy tim timmy', 'victoria vicky tori',
+  'william will bill billy liam', 'zachary zach zack', 'guadalupe lupe', 'jesus chuy', 'alejandro alex',
+  'eduardo lalo eddie', 'enrique kike', 'guillermo memo', 'ignacio nacho', 'roberto beto', 'alberto beto',
+];
+const NICKS = new Map();
+for (const g of NICK_GROUPS) {
+  const words = g.split(' ');
+  for (const w of words) {
+    if (!NICKS.has(w)) NICKS.set(w, new Set());
+    words.forEach((x) => NICKS.get(w).add(x));
+  }
+}
+
+// Edits between two words, a swap of two letters side by side counting as one ("Ngyuen" / "Nguyen").
+export function editDistance(a, b) {
+  const d = Array.from({ length: a.length + 1 }, (_, i) => [i, ...Array(b.length).fill(0)]);
+  for (let j = 1; j <= b.length; j += 1) d[0][j] = j;
+  for (let i = 1; i <= a.length; i += 1) {
+    for (let j = 1; j <= b.length; j += 1) {
+      const cost = a[i - 1] === b[j - 1] ? 0 : 1;
+      d[i][j] = Math.min(d[i - 1][j] + 1, d[i][j - 1] + 1, d[i - 1][j - 1] + cost);
+      if (i > 1 && j > 1 && a[i - 1] === b[j - 2] && a[i - 2] === b[j - 1]) d[i][j] = Math.min(d[i][j], d[i - 2][j - 2] + 1);
+    }
+  }
+  return d[a.length][b.length];
+}
+
+// How far apart two name words are: 0 = same, 1 = nickname or short form, 1-2 = a small misspelling
+// (1 edit for words of 4+ letters, 2 for 8+), Infinity = different names.
+function wordGap(x, y) {
+  if (x === y) return 0;
+  if (NICKS.get(x)?.has(y)) return 1;
+  if (x.length >= 3 && y.length >= 3 && (x.startsWith(y) || y.startsWith(x))) return 1;
+  const short = Math.min(x.length, y.length);
+  // Three-letter names only get a letter added or dropped ("Ava" / "Avva"), never changed ("Sam" / "Sal").
+  const allowed = short >= 8 ? 2 : short >= 4 || (short === 3 && Math.max(x.length, y.length) === 4) ? 1 : 0;
+  const e = allowed ? editDistance(x, y) : Infinity;
+  return e <= allowed ? e : Infinity;
+}
+
+// The closest word of `want` to any word of `have` that isn't used yet: [gap, word] or [Infinity].
+function closest(want, have, used) {
+  let best = [Infinity, ''];
+  for (const x of want) {
+    for (const y of have) {
+      if (used.has(y)) continue;
+      const g = wordGap(x, y);
+      if (g < best[0]) best = [g, y];
+    }
+  }
+  return best;
+}
+
+// A close match: the last name and the first (or middle) name each come near a different word of the
+// schedule's name. Returns the total gap (smaller = closer), or Infinity when it isn't close.
+export function closeness(scanned, student) {
+  const C = [...nameWords(student)];
+  const used = new Set();
+  const [lg, lw] = closest(nameWords(scanned.last), C, used);
+  if (lg === Infinity) return Infinity;
+  used.add(lw);
+  // A hyphenated last name also adds its joined form; don't let that count as the first name.
+  nameWords(scanned.last).forEach((w) => { if (C.includes(w)) used.add(w); });
+  const [fg] = closest(nameWords(scanned.first), C, used);
+  const [mg] = closest(nameWords(scanned.middle), C, used);
+  const other = Math.min(fg, mg + 1); // going by the middle name is a little less likely
+  return other === Infinity ? Infinity : lg + other;
+}
+
+// The name as it's spelled on the permit, in the shape the schedule uses: first and last, plus the
+// middle name only if the schedule's name had one. "Ava Ngyuen" on file + permit AVA MARIE NGUYEN -> "Ava Nguyen".
+export function permitSpelling(scanned, student) {
+  const words = String(student ?? '').trim().split(/\s+/).filter((w) => w.replace(/\./g, '').length > 1);
+  const withMiddle = words.length > 2 && scanned.middle;
+  return [scanned.first, withMiddle ? scanned.middle : '', scanned.last].map(titleCase).filter(Boolean).join(' ');
+}
+
+// True when the name on file is spelled differently from the permit (middle names, case, accents and
+// punctuation aside): then "Fix spelling on file?" is offered.
+export function spellingDiffers(scanned, student) {
+  if (!scanned || !student) return false;
+  const key = (s) => [...nameWords(String(s).replace(/-/g, ' '))].sort().join(' ');
+  return key(permitSpelling(scanned, student)) !== key(student);
+}
+
 // lessons: [{ id, day: 'YYYY-MM-DD', start: 'HH:MM', student }] — the signed-in instructor's own lessons,
 // today and the next 7 days. Returns
 //   confident: the one student that clearly fits (score 2+ and no other 2+), else null
 //   matches:   students that fit at all, best first
+//   close:     students that don't fit as above but come close (misspelling, nickname, middle name), for
+//              "Did you mean…?", closest first; never picked on their own
 //   pick:      the quick pick list: today's students (or, with none today, the week's), soonest first
-// Each student appears once, with their soonest lesson.
+// Each student appears once, with their soonest lesson. No matches and no close ones = no match at all.
 export function matchStudents(scanned, lessons, today) {
   const byStudent = new Map();
   const sorted = [...(lessons || [])].sort((a, b) => (a.day + a.start).localeCompare(b.day + b.start));
@@ -117,9 +222,14 @@ export function matchStudents(scanned, lessons, today) {
   const matches = all.filter((c) => c.score > 0).sort((a, b) => b.score - a.score || (a.day + a.start).localeCompare(b.day + b.start));
   const strong = matches.filter((c) => c.score >= 2);
   const todays = all.filter((c) => c.day === today);
+  const close = scanned
+    ? all.filter((c) => !c.score).map((c) => ({ ...c, gap: closeness(scanned, c.student) })).filter((c) => c.gap < Infinity)
+      .sort((a, b) => a.gap - b.gap || (a.day + a.start).localeCompare(b.day + b.start))
+    : [];
   return {
     confident: strong.length === 1 ? strong[0] : null,
     matches,
+    close,
     pick: todays.length ? todays : all,
   };
 }

@@ -1208,6 +1208,11 @@ html.dv-open, html.dv-open body { overflow: hidden; }
 .pm-sent { text-align: center; }
 .pm-sent-mark { display: grid; place-items: center; width: 56px; height: 56px; margin: 4px auto 10px; border-radius: 50%; background: rgba(98, 214, 156, 0.14); }
 .pm-sent-mark svg { width: 30px; height: 30px; }
+/* v3.26.0: "Fix spelling on file?" under the sent message, and the no-match button above the pick list. */
+.pm-fix { margin: 4px 0 14px; }
+.pm-fix .btn { margin-top: 6px; }
+p.pm-fix svg { width: 18px; height: 18px; margin-right: 6px; vertical-align: -3px; color: var(--good); }
+.pm-who [data-action="pm-unmatched"] + .hint { margin: 6px 0 14px; }
 @media (prefers-reduced-motion: reduce) {
   .pm-saved { animation-name: pmSavedFade; }
   .pm-saved path, .pm-sent-mark path { animation: none; stroke-dashoffset: 0; }

@@ -11,7 +11,7 @@ import { log } from './accounts.js';
 
 export const MAX_BYTES = 1.5 * 1024 * 1024; // 1.5 MB; the app's 1600 px, quality 0.8 photos are ~0.2-0.5 MB
 export const DAILY_UPLOADS = 40; // sides per account per 24 hours (20 students)
-const NEW_STUDENT_WINDOW = 24 * 60 * 60e3; // the instructor who started a record can add its sides this long
+export const NEW_STUDENT_WINDOW = 24 * 60 * 60e3; // the instructor who started a record can add its sides this long
 const SIDES = new Set(['front', 'back']);
 const ID = /^[a-f0-9]{32}$/;
 
@@ -53,13 +53,18 @@ export async function startStudent(env, who, input, now) {
     name = text(input.name, 80, "student's name").replace(/\s+/g, ' ');
   }
   if (name.length < 2) throw new Refusal(400, "Type the student's full name.");
+  const via = ['barcode', 'picked', 'typed', 'close'].includes(input.via) ? input.via : '';
+  return { studentId: await newStudent(env, who, name, now, [via, lessonId ? 'lesson' : ''].filter(Boolean).join(', ')) };
+}
+
+// One new permit record (also used for unmatched permits, permit-names.js). Returns its random id.
+export async function newStudent(env, who, name, now, details) {
   await underDailyCap(env, who, now);
   const id = randomHex(16);
   await env.DB.prepare('INSERT INTO students (id, name, name_key, created_at, created_by) VALUES (?, ?, ?, ?, ?)')
     .bind(id, name, nameKey(name), now, who.account.id).run();
-  const via = ['barcode', 'picked', 'typed'].includes(input.via) ? input.via : '';
-  await log(env, now, who.account.id, 'permit-student', id, [via, lessonId ? 'lesson' : ''].filter(Boolean).join(', '));
-  return { studentId: id };
+  await log(env, now, who.account.id, 'permit-student', id, details);
+  return id;
 }
 
 const azToday = (now, plus = 0) => new Date(now - 7 * 3600e3 + plus * 864e5).toISOString().slice(0, 10);
@@ -195,15 +200,17 @@ export async function search(env, who, url, now) {
   const q = nameKey(String(url.searchParams.get('q') || '').slice(0, 80));
   if (q.length < 2) throw new Refusal(400, 'Type at least 2 letters of the name.');
   const like = `%${q.replace(/[\\%_]/g, (c) => `\\${c}`)}%`;
-  const { results } = await env.DB.prepare(`SELECT s.id, s.name, s.created_at, s.course_completed, s.delete_on, a.name AS by_name
-      FROM students s LEFT JOIN accounts a ON a.id = s.created_by
+  const { results } = await env.DB.prepare(`SELECT s.id, s.name, s.created_at, s.course_completed, s.delete_on, a.name AS by_name,
+        s.name_was, s.name_fixed_at, f.name AS fixed_name
+      FROM students s LEFT JOIN accounts a ON a.id = s.created_by LEFT JOIN accounts f ON f.id = s.name_fixed_by
       WHERE s.name_key LIKE ? ESCAPE '\\' ORDER BY s.created_at DESC LIMIT 50`).bind(like).all();
   const students = [];
   for (const s of results) {
     const { results: photos } = await env.DB.prepare('SELECT id, side, uploaded_at FROM permits WHERE student_id = ? ORDER BY uploaded_at DESC')
       .bind(s.id).all();
     const newest = (side) => photos.find((p) => p.side === side) || null;
-    students.push({ id: s.id, name: s.name, createdAt: s.created_at, completed: s.course_completed || '', deleteOn: s.delete_on || '', by: s.by_name || '', front: newest('front'), back: newest('back') });
+    students.push({ id: s.id, name: s.name, createdAt: s.created_at, completed: s.course_completed || '', deleteOn: s.delete_on || '', by: s.by_name || '', front: newest('front'), back: newest('back'),
+      nameFix: s.name_fixed_at ? { was: s.name_was || '', by: s.fixed_name || '', at: s.name_fixed_at } : null });
   }
   await log(env, now, who.account.id, 'permit-search', '', `${results.length} found`);
   return { students };

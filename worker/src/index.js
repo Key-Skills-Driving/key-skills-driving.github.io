@@ -19,6 +19,7 @@ import * as permits from './permits.js';
 import * as schedule from './schedule.js';
 import * as sample from './sample-schedule.js';
 import * as portal from './portal.js';
+import * as names from './permit-names.js';
 
 const APP_ORIGIN = 'https://key-skills-driving.github.io';
 const DEV_ORIGIN = 'http://localhost:5173';
@@ -37,6 +38,7 @@ const PORTAL_ROUTES = new Set([
   'POST /auth/sign-in', ...WHILE_LOCKED,
   'GET /office/overview', 'GET /office/day', 'GET /office/students', 'GET /office/instructors',
   'POST /office/verify', 'POST /office/resolve', 'POST /office/completed',
+  'GET /admin/permits/unmatched', 'POST /admin/permits/unmatched/resolve',
   'GET /admin/schedule/formats', 'POST /admin/schedule/import', 'POST /admin/schedule/check',
   'POST /admin/schedule/sample', 'POST /admin/schedule/sample/clear',
 ]);
@@ -186,6 +188,11 @@ async function handle(request, env, ctx, now, office = null) {
   switch (route) {
     case 'POST /permits/student': return permits.startStudent(env, who, input, now);
     case 'GET /permits/my-lessons': return permits.myLessons(env, who, now);
+    // The permit's name vs the name on file (permit-names.js): fix the spelling, or send an unmatched permit on.
+    case 'POST /permits/fix-name': return names.fixName(env, who, input, now);
+    case 'POST /permits/unmatched': return names.unmatched(env, who, input, now);
+    case 'GET /admin/permits/unmatched': return names.unmatchedList(env, who, now, office?.email || '');
+    case 'POST /admin/permits/unmatched/resolve': return names.resolveUnmatched(env, who, input, now, office?.email || '');
     case 'POST /permits/upload': return permits.upload(env, who, request, now);
     case 'POST /admin/permits/completed': return permits.setCompleted(env, who, input, now);
     // The lesson schedule (admin accounts only: it has students' names) and the morning check run by hand.

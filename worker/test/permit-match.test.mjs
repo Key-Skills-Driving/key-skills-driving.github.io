@@ -2,7 +2,10 @@
 // All names, numbers and addresses below are made up.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { parseAamvaNames, matchStudents, nameScore, displayName, titleCase, nameWords } from '../../docs/permit-match.js';
+import {
+  parseAamvaNames, matchStudents, nameScore, displayName, titleCase, nameWords,
+  editDistance, closeness, permitSpelling, spellingDiffers,
+} from '../../docs/permit-match.js';
 
 const LF = '\n';
 const RS = '\x1e';
@@ -127,9 +130,107 @@ test('weak match only (short form) asks instead of attaching', () => {
   assert.deepEqual(r.matches.map((c) => c.lessonId), ['l5']);
 });
 
+// The three paths of a scan, end to end through the pure code permits.js runs (namesIn -> gotBarcode):
+// decoded text -> parseAamvaNames -> matchStudents -> confident pick (auto) or the pick list + name box.
+const scanFlow = (decoded) => {
+  const names = parseAamvaNames(decoded);
+  const r = matchStudents(names, lessons, TODAY);
+  return { names, auto: r.confident, offered: r.pick.map((c) => c.lessonId) };
+};
+
+test('scan path: successful read picks today\'s student automatically', () => {
+  const f = scanFlow(AZ_V10);
+  assert.deepEqual(f.names, { first: 'AVA', middle: 'MARIE', last: 'NGUYEN' });
+  assert.equal(f.auto.lessonId, 'l1');
+  assert.equal(f.auto.student, 'Ava Nguyen'); // the schedule's spelling is what gets sent
+});
+
+test('scan path: unreadable barcode falls back to typed-name entry', () => {
+  for (const decoded of ['', null, 'garbled \x00\x1d PDF417 noise', 'https://example.com/qr']) {
+    const f = scanFlow(decoded);
+    assert.equal(f.names, null);
+    assert.equal(f.auto, null); // nothing attached on its own
+    assert.deepEqual(f.offered, ['l1', 'l2', 'l5']); // pick list + the name box, as before
+  }
+});
+
+test('scan path: a name matching no lesson falls back to typed-name entry', () => {
+  const card = AZ_V10.replace('DCSNGUYEN', 'DCSPARK').replace('DACAVA', 'DACRILEY').replace('DADMARIE', 'DADNONE');
+  const f = scanFlow(card);
+  assert.deepEqual(f.names, { first: 'RILEY', middle: '', last: 'PARK' });
+  assert.equal(f.auto, null);
+  assert.deepEqual(f.offered, ['l1', 'l2', 'l5']);
+});
+
 test('no lessons today: pick list falls back to the week', () => {
   const later = lessons.filter((l) => l.day !== TODAY);
   const r = matchStudents(scan('RILEY', '', 'PARK'), later, TODAY);
   assert.deepEqual(r.pick.map((c) => c.lessonId), ['l3', 'l4']);
-  assert.deepEqual(matchStudents(null, [], TODAY), { confident: null, matches: [], pick: [] });
+  assert.deepEqual(matchStudents(null, [], TODAY), { confident: null, matches: [], close: [], pick: [] });
+});
+
+// ---------- close matches: "Did you mean…?" ----------
+
+test('edit distance counts a swap of neighbours as one', () => {
+  assert.equal(editDistance('nguyen', 'ngyuen'), 1);
+  assert.equal(editDistance('garcia', 'garcai'), 1);
+  assert.equal(editDistance('smith', 'smyth'), 1);
+  assert.equal(editDistance('lee', 'lee'), 0);
+});
+
+test('closeness: misspellings, nicknames, middle names, order', () => {
+  const s = scan('AVA', 'MARIE', 'NGUYEN');
+  assert.ok(closeness(s, 'Ava Ngyuen') < Infinity); // schedule typo
+  assert.ok(closeness(s, 'Avva Nguyen') < Infinity);
+  assert.ok(closeness(s, 'Nguen, Ava') < Infinity); // swapped order and a missing letter
+  assert.ok(closeness(s, 'Marie Nguyen') < Infinity); // goes by the middle name
+  assert.ok(closeness(scan('MICHAEL', '', 'RODRIGUEZ'), 'Mike Rodriguez') < Infinity); // nickname
+  assert.ok(closeness(scan('MICHAEL', '', 'RODRIGUEZ'), 'Mike Rodriquez') < Infinity); // nickname + typo
+  assert.ok(closeness(scan('ELIZABETH', 'ANN', 'BROOKS'), 'Liz Brooks') < Infinity);
+  assert.ok(closeness(scan('KATHERINE', '', 'OCONNOR'), "Catherine O'Conner") < Infinity); // 2 edits in a long word
+  // Not close: different people
+  assert.equal(closeness(s, 'Ben Nguyen'), Infinity); // sibling: same last name only
+  assert.equal(closeness(s, 'Ava Tran'), Infinity);
+  assert.equal(closeness(scan('SAM', '', 'LEE'), 'Sal Lee'), Infinity); // 3-letter names need to be exact
+  assert.equal(closeness(scan('RILEY', '', 'PARK'), 'Jordan Smith-Jones'), Infinity);
+  // One schedule word can't stand for both the first and the last name
+  assert.equal(closeness(scan('LEE', '', 'LEE'), 'Lee Park'), Infinity);
+});
+
+test('closer misspellings come first in "Did you mean"', () => {
+  const week = [
+    { id: 'a', day: TODAY, start: '09:00', student: 'Marie Nguyen' }, // middle name: gap 1 + 1
+    { id: 'b', day: TODAY, start: '11:00', student: 'Ava Ngyuen' }, // one swap: gap 1
+  ];
+  const r = matchStudents(scan('AVA', 'MARIE', 'NGUYEN'), week, TODAY);
+  assert.equal(r.confident, null);
+  assert.deepEqual(r.matches.map((c) => c.lessonId), ['a']); // middle name is already a weak match
+  assert.deepEqual(r.close.map((c) => c.lessonId), ['b']);
+});
+
+test('a misspelled schedule name is offered, never picked on its own', () => {
+  const typo = [...lessons.filter((l) => l.student !== 'Ava Nguyen'), { id: 'l7', day: TODAY, start: '07:30', student: 'Ava Ngyuen' }];
+  const r = matchStudents(scan('AVA', 'MARIE', 'NGUYEN'), typo, TODAY);
+  assert.equal(r.confident, null);
+  assert.deepEqual(r.matches, []);
+  assert.deepEqual(r.close.map((c) => c.lessonId), ['l7']);
+});
+
+test('no match at all, even fuzzily: no matches and no close ones', () => {
+  const r = matchStudents(scan('RILEY', '', 'PARK'), lessons, TODAY);
+  assert.deepEqual(r.matches, []);
+  assert.deepEqual(r.close, []);
+});
+
+test('permit spelling and "Fix spelling on file?"', () => {
+  const s = scan('AVA', 'MARIE', 'NGUYEN');
+  assert.equal(permitSpelling(s, 'Ava Ngyuen'), 'Ava Nguyen');
+  assert.equal(permitSpelling(s, 'Ava Maria Ngyuen'), 'Ava Marie Nguyen'); // keeps a middle name only if the schedule had one
+  assert.equal(spellingDiffers(s, 'Ava Ngyuen'), true);
+  assert.equal(spellingDiffers(s, 'Ava Nguyen'), false); // middle name left off: not a misspelling
+  assert.equal(spellingDiffers(s, 'Nguyen, Ava M.'), false);
+  assert.equal(spellingDiffers(s, 'AVA NGUYEN'), false); // case only
+  assert.equal(spellingDiffers(scan('MICHAEL', '', 'RODRIGUEZ'), 'Mike Rodriguez'), true); // nickname: their call
+  assert.equal(spellingDiffers(scan('MARIA', '', 'GARCIA-LOPEZ'), 'Maria Garcia-Lopez'), false);
+  assert.equal(spellingDiffers(null, 'Ava Nguyen'), false);
 });

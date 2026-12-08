@@ -131,6 +131,7 @@ function fakeEnv({ lessons, permits, alerts = [] }) {
       if (sql.includes('FROM lessons WHERE day = ?')) return { results: lessons.filter((l) => l.day === args[0]) };
       if (sql.includes('FROM students s JOIN permits')) return { results: permits };
       if (sql.includes('FROM permit_alerts WHERE day = ?')) return { results: alerts.filter((x) => x.day === args[0]) };
+      if (sql.includes('FROM name_fixes')) return { results: [] };
       throw new Error(`unexpected query: ${sql}`);
     },
     run: async () => {
@@ -471,4 +472,101 @@ test('the morning cron runs the check on its own (today, real clock)', async () 
   const rows = sql(`SELECT a.missing, a.day FROM permit_alerts a JOIN lessons l ON l.id = a.lesson_id WHERE l.student = 'Casey Cron'`);
   assert.deepEqual(rows, [{ missing: 'both', day: today }]);
   assert.ok(sql("SELECT COUNT(*) AS n FROM access_log WHERE action = 'permit-check' AND actor = 'server'")[0].n >= 1);
+});
+
+// ---------- permit names (v3.26.0): fix spelling on file, unmatched permits ----------
+
+test('"Fix spelling on file": the permit\'s spelling goes on file with who and when, lessons and later imports follow', async () => {
+  const at = Date.UTC(2026, 11, 21, 17, 0); // Mon Dec 21, 10:00 am in Arizona
+  for (const [auth, pin] of [[admin, '482913'], [pat, '719356'], [sam, '305718']]) {
+    assert.equal((await api('/auth/pin', { body: { pin }, auth, at })).http, 200);
+  }
+  const csv = 'Date,Start Time,Instructor,Student\n'
+    + '12/21/2026,10:15 AM,"Rivera, Pat","Okonkow, Kai"\n'
+    + '12/21/2026,1:00 PM,"Rivera, Pat","Bell, Noor"\n'
+    + '12/22/2026,9:00 AM,"Ortiz, Sam","Okonkow, Kai"\n';
+  assert.equal((await api('/admin/schedule/import', { body: { format: 'mock', text: csv }, auth: admin, at })).http, 200);
+  const ids = sql("SELECT id FROM lessons WHERE day IN ('2026-12-21', '2026-12-22') ORDER BY id").map((x) => x.id);
+  // An older record under the schedule's spelling, front only (Sam, by typing it).
+  const older = await api('/permits/student', { body: { name: 'Kai Okonkow', via: 'typed' }, auth: sam, at });
+  assert.equal((await api(`/permits/upload?student=${older.studentId}&side=front`, { raw: jpeg(), auth: sam, at })).http, 200);
+  // Pat scans KAI OKONKWO, taps the "Did you mean" Kai Okonkow: the record starts under the schedule's spelling.
+  const kai = (await api('/permits/my-lessons', { auth: pat, at })).lessons.find((l) => l.student === 'Kai Okonkow');
+  const rec = await api('/permits/student', { body: { lessonId: kai.id, via: 'close' }, auth: pat, at });
+  assert.equal(rec.http, 200, rec.error);
+  // Someone else can't respell Pat's record; a closed or made-up record is refused.
+  assert.equal((await api('/permits/fix-name', { body: { studentId: rec.studentId, name: 'Kai Okonkwo' }, auth: sam, at })).http, 404);
+  assert.equal((await api('/permits/fix-name', { body: { studentId: 'f'.repeat(32), name: 'Kai Okonkwo' }, auth: pat, at })).http, 404);
+  assert.equal((await api('/permits/fix-name', { body: { studentId: rec.studentId, name: 'Kai Okonkwo' }, auth: ownerPhone, at })).http, 401);
+  const fix = await api('/permits/fix-name', { body: { studentId: rec.studentId, name: 'Kai Okonkwo' }, auth: pat, at });
+  assert.deepEqual(fix, { name: 'Kai Okonkwo', lessons: 2, changed: true, http: 200 });
+  const patId = sql("SELECT id FROM accounts WHERE username = 'pat.r'")[0].id;
+  assert.deepEqual(sql(`SELECT name, name_was, name_fixed_by, name_fixed_at FROM students WHERE id = '${rec.studentId}'`)[0],
+    { name: 'Kai Okonkwo', name_was: 'Kai Okonkow', name_fixed_by: patId, name_fixed_at: at });
+  assert.equal(sql(`SELECT name FROM students WHERE id = '${older.studentId}'`)[0].name, 'Kai Okonkwo', 'the older record too');
+  assert.deepEqual(sql("SELECT student FROM lessons WHERE student LIKE 'Kai%' ORDER BY day").map((x) => x.student), ['Kai Okonkwo', 'Kai Okonkwo'], "Sam's lesson too: same student");
+  assert.deepEqual(sql("SELECT id FROM lessons WHERE day IN ('2026-12-21', '2026-12-22') ORDER BY id").map((x) => x.id), ids, 'lesson ids unchanged');
+  // The same spelling again changes nothing.
+  assert.equal((await api('/permits/fix-name', { body: { studentId: rec.studentId, name: 'KAI OKONKWO' }, auth: pat, at })).changed, false);
+  // The next import still has the old spelling: it gets the permit's, with the same lesson ids (no second ping).
+  assert.equal((await api('/admin/schedule/import', { body: { format: 'mock', text: csv }, auth: admin, at })).http, 200);
+  assert.deepEqual(sql("SELECT student FROM lessons WHERE student LIKE 'Kai%'").map((x) => x.student), ['Kai Okonkwo', 'Kai Okonkwo']);
+  assert.deepEqual(sql("SELECT id FROM lessons WHERE day IN ('2026-12-21', '2026-12-22') ORDER BY id").map((x) => x.id), ids);
+  // Back on Pat's record + front on Sam's older one = both on file: Kai drops off the missing list.
+  assert.equal((await api(`/permits/upload?student=${rec.studentId}&side=back`, { raw: jpeg(), auth: pat, at })).http, 200);
+  const miss = await api('/admin/permits/missing?range=week&q=okonk', { auth: admin, at });
+  assert.deepEqual(miss.students, []);
+  // Admins see the fix with the old spelling, who and when.
+  const found = (await api('/admin/permits?q=okonkwo', { auth: admin, at })).students.find((s) => s.id === rec.studentId);
+  assert.deepEqual(found.nameFix, { was: 'Kai Okonkow', by: 'Pat Rivera', at });
+  const list = await api('/admin/permits/unmatched', { auth: admin, at });
+  assert.deepEqual(list.fixes, [{ from: 'Kai Okonkow', to: 'Kai Okonkwo', by: 'Pat Rivera', at }]);
+  // A name that isn't on Pat's schedule can't be respelled from the phone.
+  const other = await api('/permits/student', { body: { name: 'Lee Someone', via: 'typed' }, auth: pat, at });
+  const no = await api('/permits/fix-name', { body: { studentId: other.studentId, name: 'Lee Sommeone' }, auth: pat, at });
+  assert.deepEqual([no.http, no.code], [404, 'no-lesson']);
+  // The log holds no names.
+  const logged = sql("SELECT details FROM access_log WHERE action = 'permit-name-fix'");
+  assert.deepEqual(logged, [{ details: '2 lessons' }]);
+});
+
+test('unmatched permits: recorded with name, instructor, time and nearest lesson; admins and the office see and handle them', async () => {
+  const at = Date.UTC(2026, 11, 21, 17, 0); // 10:00 am: Pat's 10:15 lesson is the nearest
+  const r = await api('/permits/unmatched', { body: { name: 'Riley Park' }, auth: pat, at });
+  assert.equal(r.http, 200, r.error);
+  assert.match(r.studentId, /^[a-f0-9]{32}$/);
+  assert.equal(sql(`SELECT name FROM students WHERE id = '${r.studentId}'`)[0].name, 'Riley Park', 'a permit record under the permit\'s name');
+  assert.equal((await api(`/permits/upload?student=${r.studentId}&side=back`, { raw: jpeg(), auth: pat, at })).http, 200);
+  const row = sql(`SELECT name, lesson_day, lesson_start, lesson_student, at, resolved_at FROM unmatched_permits WHERE student_id = '${r.studentId}'`)[0];
+  assert.deepEqual(row, { name: 'Riley Park', lesson_day: '2026-12-21', lesson_start: '10:15', lesson_student: 'Kai Okonkwo', at, resolved_at: null });
+  assert.deepEqual(Object.keys(sql('SELECT * FROM unmatched_permits LIMIT 1')[0]).sort(),
+    ['account_id', 'at', 'id', 'lesson_day', 'lesson_id', 'lesson_start', 'lesson_student', 'name', 'resolved_at', 'resolved_by', 'student_id'], 'nothing else from the card');
+  // Sam has no lesson today: recorded without one. Bad input refused.
+  await api('/permits/unmatched', { body: { name: 'Noah Quill' }, auth: sam, at });
+  assert.equal(sql("SELECT lesson_id FROM unmatched_permits WHERE name = 'Noah Quill'")[0].lesson_id, null);
+  assert.equal((await api('/permits/unmatched', { body: { name: '' }, auth: pat, at })).http, 400);
+  assert.equal((await api('/permits/unmatched', { body: { name: 'Riley Park' }, auth: ownerPhone, at })).http, 401);
+  // Instructors can't list or handle them; admins can.
+  assert.equal((await api('/admin/permits/unmatched', { auth: pat, at })).http, 403);
+  const list = await api('/admin/permits/unmatched', { auth: admin, at });
+  assert.equal(list.http, 200, list.error);
+  const riley = list.open.find((u) => u.name === 'Riley Park');
+  assert.deepEqual({ ...riley, id: undefined }, {
+    id: undefined, name: 'Riley Park', studentId: r.studentId, instructor: 'Pat Rivera', at,
+    lesson: { day: '2026-12-21', start: '10:15', student: 'Kai Okonkwo' }, resolved: null,
+  });
+  assert.equal((await api('/admin/permits/unmatched/resolve', { body: { id: riley.id }, auth: pat, at })).http, 403);
+  const done = await api('/admin/permits/unmatched/resolve', { body: { id: riley.id }, auth: admin, at });
+  assert.deepEqual(done.resolved, { by: 'Office Admin', at });
+  let after = await api('/admin/permits/unmatched', { auth: admin, at });
+  assert.equal(after.open.some((u) => u.id === riley.id), false);
+  assert.deepEqual(after.handled.find((u) => u.id === riley.id).resolved, { by: 'Office Admin', at });
+  await api('/admin/permits/unmatched/resolve', { body: { id: riley.id, undo: true }, auth: admin, at });
+  after = await api('/admin/permits/unmatched', { auth: admin, at });
+  assert.ok(after.open.some((u) => u.id === riley.id), 'reopened');
+  assert.equal((await api('/admin/permits/unmatched/resolve', { body: { id: 'nope' }, auth: admin, at })).http, 404);
+  // The log holds no names.
+  const logs = sql("SELECT details FROM access_log WHERE action LIKE 'permit-unmatched%' OR (action = 'permit-student' AND details = 'unmatched')");
+  assert.ok(logs.length >= 4);
+  assert.ok(logs.every((x) => !/Riley|Park|Noah|Quill/.test(x.details || '')));
 });

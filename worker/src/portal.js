@@ -154,9 +154,10 @@ export async function overview(env, who, now, email) {
   const accounts = (await env.DB.prepare("SELECT role, COUNT(*) AS n FROM accounts WHERE status = 'active' GROUP BY role").all()).results;
   const team = Object.fromEntries(accounts.map((a) => [a.role, a.n]));
   const last = await env.DB.prepare("SELECT imported_at, source FROM lessons WHERE source != 'sample' ORDER BY imported_at DESC LIMIT 1").first();
+  const unmatchedPermits = (await env.DB.prepare('SELECT COUNT(*) AS n FROM unmatched_permits WHERE resolved_at IS NULL').first()).n;
   await log(env, now, who.account.id, 'portal-dashboard', today, email);
   return {
-    today, coverage, records, lessons, flags,
+    today, coverage, records, lessons, flags, unmatchedPermits,
     team: { instructors: team.instructor || 0, admins: (team.admin || 0) + (team.owner || 0), office: team.office || 0 },
     lastImport: last ? { at: last.imported_at, source: last.source } : null,
     upNext: todays.slice(0, 12),

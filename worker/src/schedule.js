@@ -55,7 +55,21 @@ export async function sidesOnFile(env) {
     if (!map.has(k)) map.set(k, new Set());
     map.get(k).add(r.side);
   }
+  // A spelling fixed from a permit (permit-names.js): records still under the old spelling count for the new.
+  for (const [from, to] of await nameFixes(env)) {
+    const old = map.get(from);
+    if (!old) continue;
+    const k = matchKey(to);
+    if (!map.has(k)) map.set(k, new Set());
+    old.forEach((side) => map.get(k).add(side));
+  }
   return map;
+}
+
+// matchKey of an old spelling -> the spelling fixed from a permit ("Fix spelling on file?", permit-names.js).
+export async function nameFixes(env) {
+  const { results } = await env.DB.prepare('SELECT from_key, to_name FROM name_fixes').all();
+  return new Map(results.map((r) => [r.from_key, r.to_name]));
 }
 
 // '' when both sides are on file, else 'front', 'back' or 'both'.
@@ -109,14 +123,17 @@ export async function importSchedule(env, who, input, now) {
   if (!lessons.length) throw new Refusal(400, `No lessons found in that file${skipped.length ? ` (${skipped.length} lines couldn't be read)` : ''}. Is it the right format?`);
   const accounts = (await env.DB.prepare("SELECT id, name, username FROM accounts WHERE status = 'active'").all()).results;
   const days = [...new Set(lessons.map((l) => l.date))].sort();
+  const fixes = await nameFixes(env);
   const rows = [];
   const seen = new Set();
   for (const l of lessons) {
-    // The same lesson keeps the same id when the schedule is imported again, so it isn't pinged twice.
+    // The same lesson keeps the same id when the schedule is imported again, so it isn't pinged twice
+    // (from the export's own spelling, so a spelling fixed from a permit doesn't change it).
     const id = (await sha256(`${l.date}|${l.start}|${plainKey(l.instructor)}|${matchKey(l.student)}`)).slice(0, 32);
     if (seen.has(id)) continue;
     seen.add(id);
-    rows.push({ id, day: l.date, start: l.start, instructor: l.instructor, account_id: matchInstructor(accounts, l.instructor), student: l.student, student_ref: l.studentRef || null });
+    const student = fixes.get(matchKey(l.student)) || l.student;
+    rows.push({ id, day: l.date, start: l.start, instructor: l.instructor, account_id: matchInstructor(accounts, l.instructor), student, student_ref: l.studentRef || null });
   }
   const source = String(input.format);
   // Two statements in one transaction, whatever the file's size (D1's free plan allows 50 queries a request).
@@ -207,6 +224,8 @@ export function cleanUpStatements(env, now) {
   return [
     env.DB.prepare('DELETE FROM lessons WHERE day < ?').bind(cutoff),
     env.DB.prepare('DELETE FROM permit_alerts WHERE day < ?').bind(cutoff),
+    // Unmatched-permit notes the office has handled go after 90 days (open ones stay until handled).
+    env.DB.prepare('DELETE FROM unmatched_permits WHERE resolved_at IS NOT NULL AND resolved_at < ?').bind(now - 90 * DAY),
   ];
 }
 

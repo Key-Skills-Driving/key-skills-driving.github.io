@@ -236,15 +236,43 @@ async function dashboard() {
       ${tile('No completion date', o.records.noCompletion, `of ${o.records.total} permit records`, { href: '#/students/nocompletion' })}
       ${tile('Deleting in 30 days', o.records.deletingSoon, '3 years after completion (R17-5-315)', { cls: o.records.deletingSoon ? 'warn' : '', href: '#/students/deleting' })}
       ${tile('Team', o.team.instructors, `instructors · ${o.team.admins} admins · ${o.team.office} office`, { href: '#/instructors' })}
+      ${tile('Unmatched permits', o.unmatchedPermits || 0, 'scanned names on no lesson', { cls: o.unmatchedPermits ? 'warn' : 'ok', href: '#/dashboard/unmatched' })}
     </div>
     <div class="grid two">
       <div class="card"><h2>Today's lessons<span class="grow"></span><a href="#/day/${o.today}" class="small">Open the day</a></h2>${lessonTable(o.upNext, { compact: true })}</div>
       <div class="card"><h2>Open missing-photo flags<span class="grow"></span><span class="muted small">last 14 days</span></h2>${lessonTable(o.openFlags, { compact: true, showDay: true })}</div>
     </div>
+    <div class="card" id="unmatched"><h2>Unmatched permits<span class="grow"></span><span class="muted small">name on the permit fit none of the instructor's lessons</span></h2><div class="empty">Loading…</div></div>
     <p class="muted small">Last schedule import: ${o.lastImport ? `${esc(when(o.lastImport.at))} (${esc(o.lastImport.source)})` : 'none yet'}.</p>`;
   $$('.bar span', body).forEach((s) => { s.style.width = `${s.dataset.w}%`; });
   $$('[data-href]', body).forEach((t) => t.addEventListener('click', () => { location.hash = t.dataset.href; }));
   $$('tr[data-day]', body).forEach((r) => r.addEventListener('click', () => { location.hash = `#/day/${r.dataset.day}`; }));
+  await unmatchedCard($('#unmatched', body));
+}
+
+// Permits sent on by an instructor whose name fit none of their lessons, and spellings fixed from a permit.
+async function unmatchedCard(card) {
+  const head = card.querySelector('h2').outerHTML;
+  const r = await act(() => api('/admin/permits/unmatched'));
+  if (!r) return;
+  const row = (u) => `<tr data-id="${esc(u.id)}">
+      <td class="c-student">${esc(u.name)}</td>
+      <td data-label="Instructor">${esc(u.instructor || '')}<div class="who">${esc(when(u.at))}</div></td>
+      <td data-label="Lesson">${u.lesson ? `${esc(niceDay(u.lesson.day))} ${esc(niceTime(u.lesson.start))}<div class="who">${esc(u.lesson.student)}</div>` : '<span class="muted">no lesson that day</span>'}</td>
+      <td class="c-act">${u.resolved ? `<span class="chip ok">Handled</span><div class="who">${esc(u.resolved.by)} · ${esc(when(u.resolved.at))}</div><button class="btn small" data-reopen-u>Reopen</button>` : '<button class="btn small good" data-handle>Mark handled</button>'}</td></tr>`;
+  const list = [...r.open, ...r.handled];
+  card.innerHTML = `${head}
+    ${list.length ? `<table class="cards people"><thead><tr><th>Name on the permit</th><th>Instructor</th><th>Their nearest lesson</th><th></th></tr></thead><tbody>${list.map(row).join('')}</tbody></table>` : '<div class="empty">None.</div>'}
+    ${r.fixes.length ? `<h2>Spellings fixed from a permit</h2><table class="people"><thead><tr><th>Was</th><th>Now</th><th>By</th></tr></thead><tbody>
+      ${r.fixes.map((f) => `<tr><td>${esc(f.from)}</td><td>${esc(f.to)}</td><td>${esc(f.by)}<div class="who">${esc(when(f.at))}</div></td></tr>`).join('')}</tbody></table>
+      <p class="muted small">Fix these in TDS too; until then each import gets the permit's spelling.</p>` : ''}`;
+  $$('[data-handle], [data-reopen-u]', card).forEach((b) => b.addEventListener('click', async () => {
+    b.disabled = true;
+    const id = b.closest('tr').dataset.id;
+    if (await act(() => api('/admin/permits/unmatched/resolve', { id, undo: b.hasAttribute('data-reopen-u') }))) unmatchedCard(card);
+    else b.disabled = false;
+  }));
+  if (location.hash === '#/dashboard/unmatched') card.scrollIntoView();
 }
 
 function sideChips(missing) {
