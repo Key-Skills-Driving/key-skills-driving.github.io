@@ -20,6 +20,7 @@ import * as schedule from './schedule.js';
 import * as sample from './sample-schedule.js';
 import * as portal from './portal.js';
 import * as names from './permit-names.js';
+import * as exporter from './export.js';
 
 const APP_ORIGIN = 'https://key-skills-driving.github.io';
 const DEV_ORIGIN = 'http://localhost:5173';
@@ -38,6 +39,7 @@ const PORTAL_ROUTES = new Set([
   'POST /auth/sign-in', ...WHILE_LOCKED,
   'GET /office/overview', 'GET /office/day', 'GET /office/students', 'GET /office/instructors',
   'POST /office/verify', 'POST /office/resolve', 'POST /office/completed',
+  'GET /office/export', 'GET /office/wipe', 'POST /office/wipe',
   'GET /admin/permits/unmatched', 'POST /admin/permits/unmatched/resolve',
   'GET /admin/schedule/formats', 'POST /admin/schedule/import', 'POST /admin/schedule/check',
   'POST /admin/schedule/sample', 'POST /admin/schedule/sample/clear',
@@ -176,6 +178,10 @@ async function handle(request, env, ctx, now, office = null) {
       case 'POST /office/verify': return portal.verifyPhoto(env, who, input, now, email);
       case 'POST /office/resolve': return portal.resolveFlag(env, who, input, now, email);
       case 'POST /office/completed': return portal.completed(env, who, input, now, email);
+      // Export a date range (the zip is built in the browser) and wipe test data (export.js).
+      case 'GET /office/export': return exporter.exportList(env, who, url, now, email);
+      case 'GET /office/wipe': return exporter.wipeCounts(env, who);
+      case 'POST /office/wipe': return exporter.wipe(env, who, input, now, email);
       default: // the shared routes below (sign-in steps, photos, schedule)
     }
   }

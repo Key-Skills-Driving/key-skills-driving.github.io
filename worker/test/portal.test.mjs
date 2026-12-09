@@ -303,3 +303,75 @@ test('instructors list: accounts with their week, and schedule names with no acc
   assert.equal(r.people.find((p) => p.name === 'Pat Rivera').uploads30, 2);
   assert.deepEqual(r.unmatched, [], 'sample lessons are never counted as unmatched');
 });
+
+test('export: the records in a date range, with both photos, lessons and size; names never logged', async () => {
+  const r = await office('/office/export?from=2026-12-01&to=2026-12-07', { auth: desk });
+  assert.equal(r.http, 200, r.error);
+  assert.equal(r.students.length, 1);
+  const s = r.students[0];
+  assert.equal(s.name, lessons[2].student);
+  assert.deepEqual([s.by, s.startedDay, !!s.front, !!s.back, s.front.by, s.completed], ['Pat Rivera', '2026-12-07', true, true, 'Pat Rivera', '2026-12-01']);
+  assert.ok(s.front.bytes > 0 && r.totalBytes === s.front.bytes + s.back.bytes);
+  assert.ok(s.lessons.length >= 1 && s.lessons.every((l) => l.day === '2026-12-07' && l.instructor), 'the sample lesson for that name');
+  assert.equal(r.truncated, false);
+  // The photos in the list open through the photo route (the zip is built from those).
+  assert.equal((await office(`/admin/permits/photo/${s.back.id}`, { auth: desk })).http, 200);
+  // A range with nothing in it, a range that ends before the capture, and bad ranges.
+  assert.equal((await office('/office/export?from=2026-11-01&to=2026-11-30', { auth: desk })).students.length, 0);
+  assert.equal((await office('/office/export?from=2026-12-08&to=2026-12-31', { auth: desk })).students.length, 0);
+  assert.equal((await office('/office/export?from=2026-12-07&to=2026-12-01', { auth: desk })).http, 400);
+  assert.equal((await office('/office/export?from=2025-01-01&to=2026-12-07', { auth: desk })).http, 400, 'over 400 days');
+  assert.equal((await office('/office/export?from=2026-02-30&to=2026-03-01', { auth: desk })).http, 400, 'no such day');
+  assert.equal((await office('/office/export', { auth: desk })).http, 400);
+  // Staff only, portal only.
+  assert.equal((await office('/office/export?from=2026-12-01&to=2026-12-07', { auth: pat })).http, 403);
+  assert.equal((await phoneApi('/office/export?from=2026-12-01&to=2026-12-07', { auth: admin })).http, 404);
+  const logged = sql("SELECT target, details FROM access_log WHERE action = 'portal-export' ORDER BY id");
+  assert.equal(logged[0].target, '2026-12-01..2026-12-07');
+  assert.ok(logged.every((l) => !l.details.includes(s.name.split(' ')[1])), 'no names in the log');
+});
+
+test('wipe test data: master admin only, typed WIPE; permit data and files go, accounts and schedule stay', async () => {
+  // An unmatched permit and a spelling fix, so every table has something.
+  sql("INSERT INTO unmatched_permits (id, name, account_id, at) VALUES ('u1', 'Test Person', 'x', 1)");
+  sql("INSERT INTO name_fixes (from_key, from_name, to_name, to_key, fixed_by, fixed_at) VALUES ('a b', 'A B', 'A C', 'a c', 'x', 1)");
+  // Admins and office accounts can't wipe.
+  for (const auth of [admin, desk]) {
+    const r = await office('/office/wipe', { body: { confirm: 'WIPE' }, auth });
+    assert.deepEqual([r.http, r.code], [403, 'not-master']);
+    assert.equal((await office('/office/wipe', { auth })).http, 403);
+  }
+  assert.equal((await phoneApi('/office/wipe', { body: { confirm: 'WIPE' }, auth: admin })).http, 404, 'not from the phone address');
+  // The master admin's account: made on the owner phone and signed in there (the phone's role passes on).
+  const made = await phoneApi('/admin/accounts/create', { body: { name: 'Earlie', username: 'earlie.m' }, auth: ownerPhone });
+  assert.equal(made.http, 200, made.error);
+  const si = await phoneApi('/auth/sign-in', { body: { username: 'earlie.m', password: made.created.password, label: 'Test' }, auth: ownerPhone });
+  assert.equal(si.http, 200, si.error);
+  const owner = `Session ${si.session}`;
+  assert.equal((await phoneApi('/auth/password', { body: { password: 'tall cactus at noon' }, auth: owner })).needs, 'pin-set');
+  assert.equal((await phoneApi('/auth/pin-set', { body: { pin: '531864' }, auth: owner })).needs, '');
+  assert.equal(sql("SELECT role FROM accounts WHERE username = 'earlie.m'")[0].role, 'owner');
+
+  const c = await office('/office/wipe', { auth: owner });
+  assert.equal(c.http, 200, c.error);
+  assert.deepEqual([c.students, c.permits, c.unmatched_permits, c.name_fixes, c.files], [1, 2, 1, 1, 2]);
+  assert.ok(c.permit_alerts > 0);
+  const lessonsBefore = sql('SELECT COUNT(*) AS n FROM lessons')[0].n;
+  const accountsBefore = sql('SELECT COUNT(*) AS n FROM accounts')[0].n;
+  assert.equal((await office('/office/wipe', { body: {}, auth: owner })).http, 400, 'needs the typed WIPE');
+  assert.equal((await office('/office/wipe', { body: { confirm: 'wipe' }, auth: owner })).http, 400);
+  assert.equal(sql('SELECT COUNT(*) AS n FROM students')[0].n, 1, 'nothing gone without it');
+  const w = await office('/office/wipe', { body: { confirm: 'WIPE' }, auth: owner });
+  assert.equal(w.http, 200, w.error);
+  assert.deepEqual([w.done, w.files, w.removed.students, w.removed.permits], [true, 2, 1, 2]);
+  for (const t of ['students', 'permits', 'unmatched_permits', 'name_fixes', 'permit_alerts']) assert.equal(sql(`SELECT COUNT(*) AS n FROM ${t}`)[0].n, 0, t);
+  const after = await office('/office/wipe', { auth: owner });
+  assert.deepEqual([after.files, after.students], [0, 0], 'the photo files are gone from R2 too');
+  assert.equal(sql('SELECT COUNT(*) AS n FROM lessons')[0].n, lessonsBefore, 'schedule kept');
+  assert.equal(sql('SELECT COUNT(*) AS n FROM accounts')[0].n, accountsBefore, 'accounts kept');
+  assert.equal((await office('/me', { auth: desk })).http, 200, 'sessions kept');
+  assert.equal(sql("SELECT COUNT(*) AS n FROM access_log WHERE action = 'permit-wipe'")[0].n, 1);
+  // A second wipe of an empty store is fine and logs nothing.
+  assert.equal((await office('/office/wipe', { body: { confirm: 'WIPE' }, auth: owner })).done, true);
+  assert.equal(sql("SELECT COUNT(*) AS n FROM access_log WHERE action = 'permit-wipe'")[0].n, 1);
+});

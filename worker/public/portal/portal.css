@@ -206,6 +206,15 @@ dl.kv { display: grid; grid-template-columns: 160px 1fr; gap: 8px 14px; margin: 
 dl.kv dt { color: var(--muted); }
 dl.kv dd { margin: 0; }
 .dmini { display: none; }
+/* Export and wipe */
+.btn.danger { background: var(--danger-soft); border-color: var(--danger-line); color: var(--danger); font-weight: 600; }
+.range { display: flex; gap: 10px; align-items: end; flex-wrap: wrap; }
+.range label { display: flex; flex-direction: column; gap: 4px; font-size: 13px; color: var(--muted); }
+.ex-sum { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin: 4px 0 12px; }
+.ex-progress { margin-top: 10px; }
+.ex-progress progress { width: 100%; height: 10px; }
+.wipe-box { border: 1px solid var(--danger-line); }
+.wipe-box input { width: 140px; }
 
 /* ---------- phones (below 700px) ----------
    The sidebar becomes a top bar with a menu button that opens the sections as a drawer; tables become stacked
@@ -306,6 +315,14 @@ dl.kv dd { margin: 0; }
   table.people .side-cell .acts .btn, table.people .side-cell .acts .link { width: 100%; justify-content: center; }
   table.people .c-done { order: 3; flex-basis: 100%; }
   .done-cell input[type=date] { flex: 1 1 160px; }
+
+  /* Export review cards: name, then Front | Back, then lessons and completion. */
+  table.export .c-student { flex-basis: 100%; }
+  table.export .side-cell { order: 2; flex: 1 1 40%; }
+  table.export .c-les, table.export .c-done { order: 3; flex: 1 1 45%; }
+  .range > * { flex: 1 1 auto; }
+  .range label input { width: 100%; }
+  .wipe-box input { width: 100%; }
 
   /* Instructor cards: name, then a two-column list of numbers. */
   table.team tr { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }

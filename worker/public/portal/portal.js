@@ -2,6 +2,7 @@
 // Talks only to /portal/api/* on this same address, signed in with a Glovebox account
 // ("Authorization: Session <id>:<token>", kept in this PC's localStorage). Cloudflare Access sits in front.
 // Every name and every server text goes through esc().
+import { ZipWriter, ZIP_LIMIT, BIG_WARNING, folderNames, photoFile, buildCsv, presetRange } from './export-zip.js';
 
 const KEY = 'ksdsPortalSession';
 const app = document.getElementById('app');
@@ -167,6 +168,7 @@ const SECTIONS = [
   ['day', 'Today / Calendar', '▤'],
   ['students', 'Students and permits', '◧'],
   ['instructors', 'Instructors', '◉'],
+  ['export', 'Export permits', '⇩'],
   ['settings', 'Settings', '⚙'],
 ];
 
@@ -199,7 +201,7 @@ function shell(active, title, sub = '', tools = '') {
 function route() {
   if (!state.me) return;
   const [, section = 'dashboard', arg = ''] = location.hash.split('/');
-  const go = { dashboard, day, students, instructors, settings }[section] || dashboard;
+  const go = { dashboard, day, students, instructors, export: exportView, settings }[section] || dashboard;
   go(decodeURIComponent(arg));
 }
 window.addEventListener('hashchange', route);
@@ -455,6 +457,187 @@ async function instructors() {
     </tbody></table></div>`;
 }
 
+// ---------- Export permits ----------
+// Pick a range, review the records, then download one zip: students.csv plus a folder per student with the
+// newest front and back photo. The zip is built here, in this browser, photo by photo (export-zip.js); with
+// Chrome's save picker it streams straight to a file. Nothing is changed or deleted on the server.
+
+const azToday = () => new Date(Date.now() - 7 * 3600e3).toISOString().slice(0, 10);
+const mb = (n) => (n >= 1024 ** 3 ? `${(n / 1024 ** 3).toFixed(1)} GB` : `${Math.max(0.1, n / 1024 ** 2).toFixed(1)} MB`);
+let exportJob = null; // { cancel: true } while a download runs
+
+async function exportView(arg) {
+  const body = shell('export', 'Export permits', 'Review a date range, then download it as one zip: a spreadsheet plus a folder of photos per student.');
+  const today = azToday();
+  const m = /^(\d{4}-\d{2}-\d{2})\.\.(\d{4}-\d{2}-\d{2})$/.exec(arg || '');
+  const range = m ? { from: m[1], to: m[2] } : presetRange('last-month', today);
+  const presets = [['last-7', 'Last 7 days'], ['this-month', 'This month'], ['last-month', 'Last month']];
+  const isPreset = (p) => { const r = presetRange(p, today); return r.from === range.from && r.to === range.to; };
+  body.innerHTML = `
+    <div class="card"><h2>Date range<span class="grow"></span><span class="muted small">records started or photographed in the range (Arizona days)</span></h2>
+      <div class="filters">${presets.map(([id, label]) => `<button class="chipbtn ${isPreset(id) ? 'on' : ''}" data-preset="${id}">${esc(label)}</button>`).join('')}</div>
+      <div class="range"><label>From<input type="date" data-from value="${esc(range.from)}" max="${esc(today)}"></label>
+        <label>To<input type="date" data-to value="${esc(range.to)}" max="${esc(today)}"></label>
+        <button class="btn primary" data-show>Show records</button></div></div>
+    <div id="ex-list"><div class="empty">Loading…</div></div>`;
+  $$('[data-preset]', body).forEach((b) => b.addEventListener('click', () => {
+    const r = presetRange(b.dataset.preset, today);
+    location.hash = `#/export/${r.from}..${r.to}`;
+  }));
+  $('[data-show]', body).addEventListener('click', () => {
+    const from = $('[data-from]', body).value;
+    const to = $('[data-to]', body).value;
+    if (!from || !to) return toast('Pick both dates.', true);
+    if (from > to) return toast('The start date is after the end date.', true);
+    location.hash = `#/export/${from}..${to}`;
+  });
+  const r = await act(() => api(`/office/export?from=${range.from}&to=${range.to}`));
+  const box = $('#ex-list', body);
+  if (!r) { box.innerHTML = ''; return; }
+  exportReview(box, r);
+}
+
+function exportReview(box, r) {
+  const list = r.students;
+  const folders = folderNames(list);
+  const both = list.filter((s) => s.front && s.back).length;
+  const photos = list.reduce((n, s) => n + (s.front ? 1 : 0) + (s.back ? 1 : 0), 0);
+  const tooBig = r.totalBytes > ZIP_LIMIT;
+  const side = (p, label) => `<td class="side-cell" data-label="${label}">${p ? `<span class="chip ok">✓ ${label}</span><div class="who">${esc(when(p.uploadedAt))}${p.by ? ` by ${esc(p.by)}` : ''}</div>` : `<span class="chip bad">No ${label.toLowerCase()}</span>`}</td>`;
+  box.innerHTML = `
+    ${r.truncated ? `<div class="banner bad">More than ${r.max} records in this range: only the first ${r.max} are shown and exported. Pick a shorter range.</div>` : ''}
+    ${tooBig ? '<div class="banner bad">This range is too big for one zip (over 3.5 GB). Pick a shorter range.</div>' : ''}
+    <div class="card"><h2>${list.length} record${list.length === 1 ? '' : 's'} · ${esc(niceDay(r.from))} to ${esc(niceDay(r.to))}, ${esc(r.to.slice(0, 4))}<span class="grow"></span>
+      <button class="btn primary" data-zip ${list.length && !tooBig ? '' : 'disabled'}>Download zip</button></h2>
+      <div class="ex-sum"><span class="chip ok">${both} with both sides</span>${list.length - both ? `<span class="chip bad">${list.length - both} missing a side</span>` : ''}
+        <span class="chip plain">${photos} photo${photos === 1 ? '' : 's'}, about ${esc(mb(r.totalBytes))}</span></div>
+      <div class="ex-progress hidden"><progress max="1" value="0"></progress><div class="muted small" data-status></div><button class="btn small" data-cancel>Cancel</button></div>
+      ${list.length ? `<table class="cards people export"><thead><tr><th>Student</th><th>Front</th><th>Back</th><th>Lessons in range</th><th>Course completed</th></tr></thead><tbody>
+      ${list.map((s, i) => `<tr><td class="c-student"><b>${esc(s.name)}</b><div class="who">Folder: ${esc(folders[i])} · started ${esc(when(s.startedAt))}${s.by ? ` by ${esc(s.by)}` : ''}</div></td>
+        ${side(s.front, 'Front')}${side(s.back, 'Back')}
+        <td class="c-les" data-label="Lessons in range">${s.lessons.length ? s.lessons.map((l) => `${esc(niceDay(l.day))} ${esc(niceTime(l.start))}<div class="who">${esc(l.instructor)}</div>`).join('') : '<span class="muted">—</span>'}</td>
+        <td class="c-done" data-label="Course completed">${s.completed ? esc(s.completed) : '<span class="muted">not set</span>'}${s.deleteOn ? `<div class="who">photos delete on ${esc(s.deleteOn)}</div>` : ''}</td></tr>`).join('')}</tbody></table>`
+    : '<div class="empty">No permit records in this range.</div>'}</div>
+    <p class="muted small">Lesson dates come from the schedule, which keeps only the last 14 days (from ${esc(niceDay(r.lessonsKeptFrom))}); older ranges show none.
+      The zip holds students' names and ID photos: keep it on the office PC or the school's own storage, and delete it when done.
+      A downloaded copy is outside Glovebox's 3-year deletion (R17-5-315), so it has to be deleted by hand.</p>`;
+  const btn = $('[data-zip]', box);
+  btn.addEventListener('click', async () => {
+    if (exportJob) return;
+    if (r.totalBytes > BIG_WARNING && btn.dataset.sure !== '1') {
+      btn.dataset.sure = '1';
+      btn.textContent = `Download anyway (${mb(r.totalBytes)})`;
+      return toast(`That's a big zip (about ${mb(r.totalBytes)}). Press again to go ahead, or pick a shorter range.`, true);
+    }
+    await downloadZip(box, r, folders);
+  });
+}
+
+async function downloadZip(box, r, folders) {
+  const list = r.students;
+  const name = `KS permits ${r.from} to ${r.to}.zip`;
+  const btn = $('[data-zip]', box);
+  const prog = $('.ex-progress', box);
+  const bar = $('progress', prog);
+  const status = $('[data-status]', prog);
+  // Chrome on a PC: write straight to the chosen file. Elsewhere: build in memory, then save.
+  let writable = null;
+  const parts = [];
+  if (window.showSaveFilePicker) {
+    try {
+      const handle = await window.showSaveFilePicker({ suggestedName: name, types: [{ description: 'Zip file', accept: { 'application/zip': ['.zip'] } }] });
+      writable = await handle.createWritable();
+    } catch (err) {
+      if (err?.name === 'AbortError') return; // closed the picker
+      writable = null;
+    }
+  }
+  exportJob = { cancel: false };
+  btn.disabled = true;
+  prog.classList.remove('hidden');
+  $('[data-cancel]', prog).onclick = () => { if (exportJob) exportJob.cancel = true; };
+  const write = writable ? (c) => writable.write(c) : (c) => { parts.push(c); };
+  const zip = new ZipWriter(write);
+  const jobs = [];
+  list.forEach((s, i) => ['front', 'back'].forEach((sideName) => { if (s[sideName]) jobs.push({ s, i, side: sideName }); }));
+  const failed = [];
+  try {
+    await zip.add('students.csv', buildCsv(list, folders));
+    for (let n = 0; n < jobs.length; n += 1) {
+      if (exportJob.cancel) throw new Error('cancelled');
+      const { s, i, side } = jobs[n];
+      status.textContent = `Photo ${n + 1} of ${jobs.length}: ${s.name}, ${side}`;
+      bar.value = n / Math.max(jobs.length, 1);
+      try {
+        const blob = await api(`/admin/permits/photo/${s[side].id}`);
+        if (!(blob instanceof Blob)) throw new Error('not a photo');
+        await zip.add(`${folders[i]}/${photoFile(folders[i], side)}`, new Uint8Array(await blob.arrayBuffer()));
+      } catch (err) {
+        if (err instanceof ApiError && (err.code === 'signed-out' || /^needs-/.test(err.code) || err.code === 'access')) throw err;
+        failed.push(`${folders[i]}: ${side} (${err.message || 'could not be fetched'})`);
+      }
+    }
+    if (failed.length) await zip.add('MISSING PHOTOS.txt', `These photos are on record but couldn't be fetched:\r\n${failed.join('\r\n')}\r\n`);
+    await zip.finish();
+    if (writable) await writable.close();
+    else {
+      const url = URL.createObjectURL(new Blob(parts, { type: 'application/zip' }));
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = name;
+      document.body.append(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 60000);
+    }
+    bar.value = 1;
+    status.textContent = `Saved ${name}: ${list.length} records, ${jobs.length - failed.length} photos${failed.length ? `, ${failed.length} couldn't be fetched (listed in MISSING PHOTOS.txt)` : ''}.`;
+    toast('Zip saved.');
+  } catch (err) {
+    if (writable) await writable.abort().catch(() => {});
+    status.textContent = err.message === 'cancelled' ? 'Cancelled. Nothing was saved.' : `Stopped: ${err.message}`;
+    if (err.message !== 'cancelled') toast(err.message, true);
+  } finally {
+    parts.length = 0;
+    exportJob = null;
+    btn.disabled = false;
+  }
+}
+
+// Master admin only: clears permit records, photos, unmatched permits, spelling fixes and flags.
+async function wipeCard(card) {
+  const c = await act(() => api('/office/wipe'));
+  if (!c) { card.remove(); return; }
+  const rows = c.students + c.permits + c.unmatched_permits + c.name_fixes + c.permit_alerts;
+  card.innerHTML = `<h2>Wipe test data</h2>
+    <p class="muted small">Deletes every permit record and photo (${c.students} records, ${c.permits} photo rows, ${c.files}${c.moreFiles ? '+' : ''} photo files),
+      ${c.unmatched_permits} unmatched permits, ${c.name_fixes} spelling fixes and ${c.permit_alerts} missing-photo flags. Accounts, phones, settings and the lesson schedule stay.</p>
+    <div class="banner bad">This can't be undone. Real permits are kept 3 years by law (R17-5-315): only wipe while everything on file is test data. Export first if unsure.</div>
+    <div class="form-row"><input type="text" data-confirm placeholder="Type WIPE" autocomplete="off" aria-label="Type WIPE to confirm">
+      <button class="btn danger" data-wipe ${rows || c.files ? '' : 'disabled'}>Wipe test data</button></div>
+    <div class="muted small" data-wout>${rows || c.files ? '' : 'Nothing to wipe.'}</div>`;
+  $('[data-wipe]', card).addEventListener('click', async () => {
+    const confirm = $('[data-confirm]', card).value.trim();
+    if (confirm !== 'WIPE') return toast('Type WIPE to confirm.', true);
+    const b = $('[data-wipe]', card);
+    b.disabled = true;
+    const out = $('[data-wout]', card);
+    let files = 0;
+    let removed = null;
+    for (let round = 0; round < 500; round += 1) {
+      const r = await act(() => api('/office/wipe', { confirm }));
+      if (!r) { b.disabled = false; return; }
+      removed = removed || r.removed;
+      files += r.files;
+      out.textContent = `Deleting photo files… ${files} so far.`;
+      if (r.done) break;
+    }
+    out.textContent = `Wiped: ${removed.students} records, ${removed.permits} photo rows, ${files} photo files, ${removed.unmatched_permits} unmatched permits, ${removed.name_fixes} spelling fixes, ${removed.permit_alerts} flags.`;
+    toast('Test data wiped.');
+    setTimeout(() => wipeCard(card), 4000);
+  });
+}
+
 // ---------- Settings ----------
 
 async function settings() {
@@ -480,7 +663,9 @@ async function settings() {
     <div class="card"><h2>Appearance</h2>
       <div class="seg" role="group" aria-label="Appearance">${['dark', 'light'].map((m) => `<button class="btn${look === m ? ' on' : ''}" data-theme="${m}" aria-pressed="${look === m}">${m === 'dark' ? 'Dark' : 'Light'}</button>`).join('')}</div>
       <p class="muted small">Applies to this PC only. Dark is the default.</p></div>
+    ${a.role === 'owner' ? '<div class="card wipe-box" id="wipe"><h2>Wipe test data</h2><div class="empty">Loading…</div></div>' : ''}
   </div>`;
+  if ($('#wipe', body)) wipeCard($('#wipe', body));
   $$('[data-theme]', body).forEach((b) => b.addEventListener('click', () => {
     const now = window.ksTheme?.set(b.dataset.theme) || 'dark';
     $$('[data-theme]', body).forEach((x) => { x.classList.toggle('on', x.dataset.theme === now); x.setAttribute('aria-pressed', String(x.dataset.theme === now)); });
