@@ -280,7 +280,7 @@ export function startDrive(opts) {
   base.marks = makeMarks(route, base);
   dv = {
     route, opts, guide, base, path: base, pathId: 0, s: 0, started: false, ready: false, off: false, offSince: 0,
-    fix: null, said: new Set(), muted: false, follow: true, shown: null, shownS: null, map: null, car: null,
+    fix: null, said: new Set(), muted: false, follow: true, touching: new Set(), shown: null, shownS: null, map: null, car: null,
     canReroute: opts.mode !== 'student' && deps.device().status === 'approved',
     reroutes: 0, lastReroute: -Infinity, rerouting: false, driven: 0, startedAt: 0, endArmed: 0,
     speed: route.seconds > 0 ? route.meters / route.seconds : 11, // the route's own average, for time left
@@ -370,14 +370,30 @@ async function setupMap() {
     map.addLayer({ id: 'dv-ahead', type: 'line', source: 'dv-ahead', layout: { 'line-join': 'round', 'line-cap': 'round' }, paint: { 'line-color': '#f5b400', 'line-width': 6 } });
     updateAhead();
   });
-  // Dragging or pinching the map stops it following the car until Re-center.
+  // Dragging, pinching or scrolling the map stops it following the car until Re-center.
+  // While a finger is down the camera is left alone: MapLibre's jumpTo cancels any gesture
+  // still starting, so moving the camera every frame used to make the map impossible to drag.
   const stopFollowing = (e) => {
-    if (!e.originalEvent || !dv?.started) return;
-    dv.follow = false;
-    show('dv-recenter', true);
+    if (dv !== d || (e && !e.originalEvent)) return;
+    if (d.follow) show('dv-recenter', true);
+    d.follow = false;
   };
+  const box = map.getCanvasContainer();
+  const fingerDown = (e) => { d.touching.add(e.pointerId); };
+  const fingerUp = (e) => { d.touching.delete(e.pointerId); };
+  box.addEventListener('pointerdown', fingerDown);
+  addEventListener('pointerup', fingerUp);
+  addEventListener('pointercancel', fingerUp);
+  d.unlisten = () => {
+    removeEventListener('pointerup', fingerUp);
+    removeEventListener('pointercancel', fingerUp);
+  };
+  box.addEventListener('touchstart', (e) => { if (e.touches.length > 1) stopFollowing(); }, { passive: true });
+  box.addEventListener('wheel', () => stopFollowing(), { passive: true });
   map.on('dragstart', stopFollowing);
   map.on('zoomstart', stopFollowing);
+  map.on('rotatestart', stopFollowing);
+  map.on('pitchstart', stopFollowing);
   const pinEl = document.createElement('div');
   pinEl.className = 'rt-pin rt-pin-start';
   pinEl.textContent = 'S';
@@ -758,7 +774,7 @@ function frame(now) {
   const zoom = dv.started ? 17.3 - Math.min(1, Math.max(0, (f.speed - 12) / 14)) * 1.6 : 15.5;
   sh.zoom += (zoom - sh.zoom) * Math.min(1, dt * 1.5);
   dv.car.setLngLat([sh.lon, sh.lat]).setRotation(sh.heading);
-  if (!dv.follow) return;
+  if (!dv.follow || dv.touching.size) return;
   // Nothing to redraw while the car sits at a light.
   const cam = dv.cam;
   if (cam && Math.abs(cam.lat - sh.lat) < 1e-7 && Math.abs(cam.lon - sh.lon) < 1e-7 && Math.abs(turnAngle(cam.heading, sh.heading)) < 0.05 && Math.abs(cam.zoom - sh.zoom) < 0.002) return;
@@ -797,6 +813,7 @@ function close(fromBack) {
   dv = null;
   stopWatching(d);
   cancelAnimationFrame(d.raf);
+  d.unlisten?.();
   if ('speechSynthesis' in window) speechSynthesis.cancel();
   d.map?.remove();
   $('dv')?.remove();
@@ -841,6 +858,7 @@ export const driveActions = {
   'dv-recenter': () => {
     if (!dv) return;
     dv.follow = true;
+    dv.touching.clear(); // in case a lifted finger was never reported
     dv.cam = null;
     show('dv-recenter', false);
   },
